@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1210,5 +1211,135 @@ func TestDockRegionMountsActivityTrayAndComposerDirectly(t *testing.T) {
 	want := []string{"omp.hud.activity", "omp.tray", "omp.editor"}
 	if !reflect.DeepEqual(roles, want) {
 		t.Fatalf("expected direct dock children roles %v (no dock.wrap), got %v", want, roles)
+	}
+}
+
+func TestBypassPermissionsToggleAutoApprovesAndRestartsBackend(t *testing.T) {
+	var mu sync.Mutex
+	var seenSkip []bool
+	var resumedIDs []string
+
+	app := NewApp(context.Background(), Options{
+		Cwd:     t.TempDir(),
+		HomeDir: t.TempDir(),
+		StartBackend: func(bctx context.Context, cfg acp.Config) (*acp.Client, error) {
+			mu.Lock()
+			seenSkip = append(seenSkip, cfg.SkipPermissions)
+			mu.Unlock()
+
+			clientInR, serverOutW := io.Pipe()
+			serverInR, clientOutW := io.Pipe()
+			go func() {
+				defer serverOutW.Close()
+				rd := bufio.NewReader(serverInR)
+				send := func(v any) {
+					b, _ := json.Marshal(v)
+					_, _ = serverOutW.Write(append(b, '\n'))
+				}
+				for {
+					line, err := rd.ReadBytes('\n')
+					if err != nil {
+						return
+					}
+					var msg map[string]any
+					if json.Unmarshal(line, &msg) != nil {
+						continue
+					}
+					method, _ := msg["method"].(string)
+					id := msg["id"]
+					params, _ := msg["params"].(map[string]any)
+					switch method {
+					case "initialize":
+						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "Antigravity", "version": "1.5.27"}}})
+					case "session/new":
+						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"sessionId": "sess-bypass-1"}})
+					case "session/resume":
+						sid, _ := params["sessionId"].(string)
+						mu.Lock()
+						resumedIDs = append(resumedIDs, sid)
+						mu.Unlock()
+						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"sessionId": sid}})
+					case "session/close", "session/set_config_option", "session/set_mode":
+						send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{}})
+					}
+				}
+			}()
+			return acp.NewClientOverIO(bctx, clientInR, clientOutW, cfg), nil
+		},
+	})
+	defer app.Shutdown()
+
+	if _, _, err := app.ensureSession(context.Background()); err != nil {
+		t.Fatalf("ensureSession: %v", err)
+	}
+
+	// Queue a pending permission request, then enable bypass via `/mode bypass`.
+	replyCh := make(chan acp.PermissionOutcome, 1)
+	app.mu.Lock()
+	app.permQueue = append(app.permQueue, &pendingPermission{
+		Req: acp.PermissionRequest{
+			RequestID: "p1",
+			ToolCall:  acp.ToolCallPayload{ToolCallID: "tc1", Title: "Run cmd"},
+			Options:   []acp.PermissionOption{{OptionID: "allow_once", Kind: "allow_once", Name: "Allow"}},
+		},
+		ReplyCh: replyCh,
+	})
+	app.mu.Unlock()
+
+	app.SetOptionByUser("mode", "bypass")
+
+	select {
+	case out := <-replyCh:
+		if out.Outcome != "selected" || out.OptionID != "allow_once" {
+			t.Fatalf("expected queued permission auto-approved, got %+v", out)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for queued permission auto-approval")
+	}
+
+	// Restart banner must appear while live backend lacks --dangerously-skip-permissions.
+	app.mu.Lock()
+	if !app.needsBypassRestartLocked() {
+		t.Fatal("expected needsBypassRestartLocked=true before restarting backend")
+	}
+	viewBefore := app.BuildViewLocked()
+	app.mu.Unlock()
+	if _, ok := findElementByRole(regionElements(viewBefore.Dock), "tagy.bypass.restart"); !ok {
+		t.Fatal("expected tagy.bypass.restart banner in dock before backend restart")
+	}
+
+	// Restarting backend launches a fresh client with SkipPermissions=true and resumes sess-bypass-1.
+	if err := app.RestartBackendForPermissions(); err != nil {
+		t.Fatalf("RestartBackendForPermissions: %v", err)
+	}
+
+	mu.Lock()
+	gotSkip := slices.Clone(seenSkip)
+	gotResumed := slices.Clone(resumedIDs)
+	mu.Unlock()
+	if !reflect.DeepEqual(gotSkip, []bool{false, true}) {
+		t.Fatalf("expected backend SkipPermissions sequence [false true], got %v", gotSkip)
+	}
+	if !reflect.DeepEqual(gotResumed, []string{"sess-bypass-1"}) {
+		t.Fatalf("expected session/resume for sess-bypass-1, got %v", gotResumed)
+	}
+
+	app.mu.Lock()
+	if app.needsBypassRestartLocked() {
+		t.Fatal("expected needsBypassRestartLocked=false after restart")
+	}
+	modeChoices := app.buildConfigChoicesLocked("mode")
+	app.mu.Unlock()
+	if len(modeChoices) == 0 || modeChoices[len(modeChoices)-1].ID != bypassPermissionsModeID || !modeChoices[len(modeChoices)-1].Current {
+		t.Fatalf("expected current bypass-permissions entry in mode picker, got %+v", modeChoices)
+	}
+
+	// Shift+Tab (CycleMode) exits bypass safely and prompts to restart to restore backend checks.
+	app.CycleMode()
+	app.mu.Lock()
+	exited := !app.skipPerms && app.needsBypassRestartLocked()
+	app.mu.Unlock()
+	if !exited {
+		t.Fatal("expected CycleMode to exit bypass and request backend restart")
 	}
 }

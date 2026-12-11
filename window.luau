@@ -239,6 +239,13 @@ local COMMANDS: { { id: string, title: string, run: (cx: WindowCx) -> () } } = {
 		end,
 	},
 	{
+		id = "new-chat-bypass",
+		title = "Antigravity: New Chat (Bypass Permissions)",
+		run = function(cx: WindowCx)
+			launchInAgentBlock(cx, "tab", "--dangerously-skip-permissions")
+		end,
+	},
+	{
 		id = "split-chat",
 		title = "Antigravity: Split Chat",
 		run = function(cx: WindowCx)

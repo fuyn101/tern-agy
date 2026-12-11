@@ -1571,7 +1571,10 @@ func populateToolPresentation(e *ToolEntry, tc acp.ToolCallPayload, cwd string) 
 }
 
 func (a *App) onPermissionRequest(ctx context.Context, req acp.PermissionRequest) (acp.PermissionOutcome, error) {
-	if a.opts.SkipPermissions {
+	a.mu.Lock()
+	skip := a.skipPerms
+	a.mu.Unlock()
+	if skip {
 		return acp.PermissionOutcome{
 			Outcome:  "selected",
 			OptionID: req.SelectOptionID(true, false),

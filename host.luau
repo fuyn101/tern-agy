@@ -772,6 +772,9 @@ tern.on("spawn", function(spec: SpawnSpec): SpawnSpec?
 			if string.find(normArg, "%-%-open%-resume") ~= nil then
 				table.insert(directArgs, "--open-resume")
 			end
+			if string.find(normArg, "%-%-dangerously%-skip%-permissions") ~= nil then
+				table.insert(directArgs, "--dangerously-skip-permissions")
+			end
 			spec.program = cachedTagyPath
 			spec.args = directArgs
 		end

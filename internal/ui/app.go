@@ -136,8 +136,11 @@ type App struct {
 	modelLabel  string
 	effortValue string
 	effortLabel string
-	modeValue   string
-	modeLabel   string
+	modeValue             string
+	modeLabel             string
+	skipPerms             bool
+	backendSkipPerms      bool
+	bypassBannerDismissed bool
 
 	usedTokens    int64
 	contextWindow int64
@@ -262,8 +265,10 @@ func NewApp(parent context.Context, opts Options) *App {
 		modelLabel:      displayModel,
 		effortValue:     prefEffort,
 		effortLabel:     strings.ToLower(prefEffort),
-		modeValue:       prefMode,
-		modeLabel:       prettyModeName(prefMode),
+		modeValue:        prefMode,
+		modeLabel:        prettyModeName(prefMode),
+		skipPerms:        opts.SkipPermissions,
+		backendSkipPerms: opts.SkipPermissions,
 		toolIndex:       make(map[string]*TurnItem),
 		foldOverrides:   make(map[string]bool),
 		inFlightPrompts: make(map[uint64]*inFlightPrompt),

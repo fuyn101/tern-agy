@@ -126,6 +126,7 @@ func (a *App) ensureClient(ctx context.Context) (*acp.Client, error) {
 	a.connEpoch++
 	connEpoch := a.connEpoch
 	addDirs := slices.Clone(a.opts.AddDirs)
+	skipPerms := a.skipPerms
 	a.connState = "starting"
 	a.connErr = ""
 	a.mu.Unlock()
@@ -136,7 +137,7 @@ func (a *App) ensureClient(ctx context.Context) (*acp.Client, error) {
 		Cwd:             a.cwd,
 		AddDirs:         addDirs,
 		Sandbox:         a.opts.Sandbox,
-		SkipPermissions: a.opts.SkipPermissions,
+		SkipPermissions: skipPerms,
 		Agent:           a.opts.Agent,
 		ClientName:      "tagy",
 		ClientVersion:   a.opts.Version,
@@ -178,6 +179,10 @@ func (a *App) ensureClient(ctx context.Context) (*acp.Client, error) {
 		return nil, context.Canceled
 	}
 	a.client = cl
+	a.backendSkipPerms = skipPerms
+	if a.skipPerms == a.backendSkipPerms {
+		a.bypassBannerDismissed = false
+	}
 	if initRes.AgentInfo.Version != "" {
 		a.agentVer = initRes.AgentInfo.Version
 	}
@@ -688,10 +693,94 @@ func (a *App) persistUserPreferencesAsync(configID, baseModelLabel, effortVal, m
 	_ = acp.SaveUserPreferences(homeDir, patch)
 }
 
+const bypassPermissionsModeID = "bypass-permissions"
+
+func isBypassModeAlias(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case bypassPermissionsModeID, "bypass", "dangerous", "dangerously-skip-permissions", "yolo":
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *App) needsBypassRestartLocked() bool {
+	return a.client != nil && a.skipPerms != a.backendSkipPerms
+}
+
+// SetBypassPermissions toggles runtime `--dangerously-skip-permissions` mode.
+// When enabled, incoming and already-queued ACP permission requests are
+// auto-approved immediately, and a non-modal restart prompt lets the user
+// restart the `agy acp` subprocess in place (resuming the same conversation) so
+// backend/subagent checks match.
+func (a *App) SetBypassPermissions(enabled bool) {
+	var pendingSteers []promptLaunch
+	a.mu.Lock()
+	a.skipPerms = enabled
+	a.bypassBannerDismissed = false
+	needsRestart := a.needsBypassRestartLocked()
+	if enabled {
+		for len(a.permQueue) > 0 {
+			a.resolvePermissionLocked(true, false, false)
+		}
+		pendingSteers = a.dispatchPendingSteersLocked()
+		if needsRestart {
+			a.enqueueToastLocked(ui.ToneWarning, "Bypass active for ACP prompts — click Restart agy & resume to apply --dangerously-skip-permissions")
+		} else {
+			a.enqueueToastLocked(ui.ToneWarning, "Bypass permissions enabled — tool calls will be auto-approved")
+		}
+	} else {
+		if needsRestart {
+			a.enqueueToastLocked(ui.ToneInfo, "Bypass disabled — click Restart agy & resume to restore backend permission prompts")
+		} else {
+			a.enqueueToastLocked(ui.ToneInfo, "Bypass permissions disabled")
+		}
+	}
+	a.bumpViewCacheLocked()
+	a.mu.Unlock()
+	a.requestRedraw()
+	if enabled {
+		a.focusComposer()
+	}
+	a.launchPrompts(pendingSteers)
+}
+
+// RestartBackendForPermissions cleanly restarts the `agy acp` child process with
+// the current `skipPerms` flag and resumes the active session in place.
+func (a *App) RestartBackendForPermissions() error {
+	a.mu.Lock()
+	cl := a.client
+	sid := a.sessionID
+	wasRunning := a.running
+	targetSkip := a.skipPerms
+	a.bypassBannerDismissed = false
+	a.drainBlockedRequestsLocked(true)
+	a.mu.Unlock()
+
+	if wasRunning && cl != nil && sid != "" {
+		_ = cl.Cancel(sid)
+	}
+	if err := a.Reconnect(); err != nil {
+		return err
+	}
+	if targetSkip {
+		a.pushToast("warning", "Restarted agy acp with --dangerously-skip-permissions (session resumed)")
+	} else {
+		a.pushToast("success", "Restarted agy acp with permission prompts enabled (session resumed)")
+	}
+	return nil
+}
+
 // CycleMode steps through real available execution modes (`Shift+Tab`) reported
 // by live `agy acp` `SessionState` (`ConfigOptions` / `Modes.AvailableModes`).
+// Exiting Bypass permissions returns to normal ACP modes without cycling back
+// into Bypass automatically.
 func (a *App) CycleMode() {
 	a.mu.Lock()
+	if a.skipPerms {
+		a.skipPerms = false
+		a.bypassBannerDismissed = false
+	}
 	var modes []string
 	if opt, ok := acp.FindConfig(a.configOpts, "mode"); ok && len(opt.Options) > 0 {
 		for _, ch := range opt.Options {
@@ -738,7 +827,15 @@ func (a *App) CycleMode() {
 // the active `agy acp` session via `SetConfigOption` and persisting losslessly to
 // `~/.gemini/antigravity-cli/settings.json`.
 func (a *App) SetOptionByUser(configID, value string) {
+	if configID == "mode" && isBypassModeAlias(value) {
+		a.SetBypassPermissions(true)
+		return
+	}
 	a.mu.Lock()
+	if configID == "mode" && a.skipPerms {
+		a.skipPerms = false
+		a.bypassBannerDismissed = false
+	}
 	hasLiveOpts := len(a.configOpts) > 0
 	if configID == "thought_level" && hasLiveOpts {
 		if _, ok := acp.FindConfig(a.configOpts, "thought_level"); !ok {
@@ -1308,7 +1405,15 @@ func (a *App) buildConfigChoicesLocked(configID string) []PickerChoice {
 			}
 			switch configID {
 			case "mode":
+				pc.Group = "modes"
+				pc.GroupLabel = "Execution Modes"
 				pc.Icon = modeChoiceIcon(val)
+				pc.Current = !a.skipPerms && isCurrent
+				if pc.Current {
+					pc.Dot = ui.ToneSuccess
+				} else {
+					pc.Dot = ""
+				}
 				if pc.Detail == "" && !strings.EqualFold(label, val) {
 					pc.Detail = val
 				}
@@ -1321,25 +1426,30 @@ func (a *App) buildConfigChoicesLocked(configID string) []PickerChoice {
 			}
 			out = append(out, pc)
 		}
+		if configID == "mode" {
+			out = append(out, a.buildBypassModeChoiceLocked())
+		}
 		return out
 	}
 
-	if configID == "mode" && len(a.availableModes) > 0 {
-		out := make([]PickerChoice, 0, len(a.availableModes))
+	if configID == "mode" {
+		out := make([]PickerChoice, 0, len(a.availableModes)+1)
 		for _, md := range a.availableModes {
 			val := md.ID
 			label := firstNonEmptyStr(md.Name, prettyModeName(val))
-			isCurrent := strings.EqualFold(val, a.modeValue)
+			isCurrent := !a.skipPerms && strings.EqualFold(val, a.modeValue)
 			detail := strings.TrimSpace(md.Description)
 			if detail == "" && !strings.EqualFold(label, val) {
 				detail = val
 			}
 			pc := PickerChoice{
-				ID:      val,
-				Label:   label,
-				Detail:  detail,
-				Icon:    modeChoiceIcon(val),
-				Current: isCurrent,
+				ID:         val,
+				Group:      "modes",
+				GroupLabel: "Execution Modes",
+				Label:      label,
+				Detail:     detail,
+				Icon:       modeChoiceIcon(val),
+				Current:    isCurrent,
 				OnPick: func() {
 					a.SetOptionByUser("mode", val)
 				},
@@ -1349,9 +1459,34 @@ func (a *App) buildConfigChoicesLocked(configID string) []PickerChoice {
 			}
 			out = append(out, pc)
 		}
-		return out
+		if len(out) > 0 || a.client != nil || a.skipPerms {
+			out = append(out, a.buildBypassModeChoiceLocked())
+			return out
+		}
 	}
 	return nil
+}
+
+func (a *App) buildBypassModeChoiceLocked() PickerChoice {
+	pc := PickerChoice{
+		ID:         bypassPermissionsModeID,
+		Group:      "elevated",
+		GroupLabel: "Dangerous",
+		Label:      "Bypass permissions",
+		Detail:     "Auto-approve all tool calls · prompts to restart agy acp",
+		Icon:       ui.IconShieldAlert,
+		Tone:       ui.ToneError,
+		BadgeChips: []ui.Chip{{Text: "dangerous", Tone: ui.ToneError, Title: "Passes --dangerously-skip-permissions on restart and auto-approves ACP requests immediately"}},
+		SearchText: "bypass dangerous dangerously-skip-permissions yolo skip auto approve",
+		Current:    a.skipPerms,
+		OnPick: func() {
+			a.SetBypassPermissions(true)
+		},
+	}
+	if a.skipPerms {
+		pc.Dot = ui.ToneError
+	}
+	return pc
 }
 
 // OpenResumePicker opens the native `ui.Picker` directly at the `Layer` root

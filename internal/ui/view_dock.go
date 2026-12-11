@@ -57,6 +57,10 @@ func (a *App) buildDockRegionLocked() tern.Nodes {
 		dock = append(dock, a.buildElicitationDockNodeLocked(a.elicQueue[0]))
 	}
 
+	if bypassNode := a.buildBypassRestartNodeLocked(); bypassNode != nil {
+		dock = append(dock, bypassNode)
+	}
+
 	if authNode := a.buildAuthRecoveryNodeLocked(); authNode != nil {
 		dock = append(dock, authNode)
 	}
@@ -775,26 +779,40 @@ func (a *App) buildComposerExtrasLocked() tern.Element {
 	activeMode := firstNonEmptyStr(a.modeValue, "auto")
 	modeTone := ui.ToneSuccess
 	modeIcon := ui.IconBolt
-	switch activeMode {
-	case "accept-edits":
-		modeTone = ui.ToneInfo
-		modeIcon = ui.IconPen
-	case "plan":
-		modeTone = ui.ToneAccent
-		modeIcon = ui.IconLayers
-	case "default":
-		modeTone = ui.ToneWarning
-		modeIcon = "shield"
+	modeText := firstNonEmptyStr(a.modeLabel, prettyModeName(activeMode))
+	modeTip := modeConsequenceHint(activeMode) + " · Click to choose mode · Shift+Tab to cycle"
+	if a.skipPerms {
+		modeTone = ui.ToneError
+		modeIcon = ui.IconShieldAlert
+		modeText = "Bypass"
+		modeTip = "Bypass permissions enabled (auto-approves tool calls) · Click to switch mode or restart agy acp"
+	} else {
+		switch activeMode {
+		case "accept-edits":
+			modeTone = ui.ToneInfo
+			modeIcon = ui.IconPen
+		case "plan":
+			modeTone = ui.ToneAccent
+			modeIcon = ui.IconLayers
+		case "default":
+			modeTone = ui.ToneWarning
+			modeIcon = "shield"
+		}
+	}
+	if a.needsBypassRestartLocked() {
+		modeText += " · restart"
 	}
 	segs = append(segs, ui.Seg{
 		Common: ui.Common{
-			Key:     "mode",
-			Tone:    modeTone,
-			Title:   modeConsequenceHint(activeMode) + " · Click or press Shift+Tab to cycle",
-			OnClick: func(*tern.Action) { go a.CycleMode() },
+			Key:   "mode",
+			Tone:  modeTone,
+			Title: modeTip,
+			OnClick: func(*tern.Action) {
+				go a.OpenConfigPicker("mode", "Execution Mode", ui.IconSliders, "Search agent modes…")
+			},
 		},
 		Icon:     modeIcon,
-		Text:     firstNonEmptyStr(a.modeLabel, prettyModeName(activeMode)),
+		Text:     modeText,
 		Priority: 7,
 	})
 
@@ -920,6 +938,82 @@ func (a *App) buildLayerRegionLocked() tern.Element {
 		return nil
 	}
 	return layer
+}
+
+func (a *App) buildBypassRestartNodeLocked() tern.Element {
+	if !a.needsBypassRestartLocked() || a.bypassBannerDismissed || len(a.elicQueue) > 0 {
+		return nil
+	}
+	tone := ui.ToneInfo
+	head := "Restart agy acp to restore permission prompts"
+	detail := "Bypass is off in tagy, while the active agy acp process still runs with --dangerously-skip-permissions. Restart resumes this conversation in place."
+	btnVariant := ui.ButtonDefault
+	if a.skipPerms {
+		tone = ui.ToneWarning
+		head = "Bypass permissions enabled (restart recommended)"
+		detail = "ACP permission requests are auto-approved right now. Restart agy acp with --dangerously-skip-permissions so backend & subagent checks are skipped too (resumes this chat)."
+		btnVariant = ui.ButtonPrimary
+	}
+	btnLabel := "Restart agy & resume"
+	if a.running {
+		btnLabel = "Interrupt & restart"
+		detail += " The active turn will be cancelled before reconnecting."
+	}
+	var restartDisabled ui.Disabled
+	if a.reconnecting {
+		restartDisabled = ui.Off
+	}
+	return ui.Card{
+		Common: ui.Common{Key: "bypass_restart", Role: "tagy.bypass.restart", Tone: tone},
+		Icon:   ui.IconShieldAlert,
+		Head:   ui.Spans(ui.Span{T: head, S: "strong"}),
+		End: ui.Row{
+			Common: ui.Common{Key: "actions"},
+			Gap:    ui.GapXS,
+			Align:  ui.AlignCenter,
+			Children: ui.Nodes(
+				ui.Button{
+					Common: ui.Common{
+						Key:   "restart",
+						Title: "Restart the agy acp child process with the updated permission setting and resume this session",
+						OnClick: func(*tern.Action) {
+							go func() { _ = a.RestartBackendForPermissions() }()
+						},
+					},
+					Text:     btnLabel,
+					Icon:     ui.IconRedo,
+					Variant:  btnVariant,
+					Size:     ui.SizeSM,
+					Busy:     a.reconnecting,
+					Disabled: restartDisabled,
+				},
+				ui.Button{
+					Common: ui.Common{
+						Key:   "later",
+						Title: "Hide this reminder for now",
+						OnClick: func(*tern.Action) {
+							a.mu.Lock()
+							a.bypassBannerDismissed = true
+							a.forceFocus = true
+							a.mu.Unlock()
+							a.requestRedraw()
+							a.focusComposer()
+						},
+					},
+					Text:    "Later",
+					Variant: ui.ButtonQuiet,
+					Size:    ui.SizeSM,
+				},
+			),
+		},
+		Children: ui.Nodes(
+			ui.Text{
+				Common: ui.Common{Key: "msg"},
+				Spans:  []ui.Span{{T: detail, S: "muted"}},
+				Wrap:   ui.WrapWord,
+			},
+		),
+	}
 }
 
 func (a *App) buildAuthRecoveryNodeLocked() tern.Element {
