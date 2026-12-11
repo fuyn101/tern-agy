@@ -1186,3 +1186,29 @@ func collectPlainText(b *strings.Builder, n tern.Node) {
 	}
 }
 
+func TestDockRegionMountsActivityTrayAndComposerDirectly(t *testing.T) {
+	app := NewApp(context.Background(), Options{Cwd: t.TempDir(), HomeDir: t.TempDir()})
+	defer app.Shutdown()
+
+	app.mu.Lock()
+	app.subagents.Records = []*SubagentRecord{{
+		ID:          "sub-direct-1",
+		Ref:         "Reviewer",
+		DisplayName: "Reviewer",
+		Status:      "done",
+	}}
+	view := app.BuildViewLocked()
+	app.mu.Unlock()
+
+	roots := regionElements(view.Dock)
+	var roles []string
+	for _, el := range roots {
+		if r, _ := el.Node().Props["role"].(string); r != "" {
+			roles = append(roles, r)
+		}
+	}
+	want := []string{"omp.hud.activity", "omp.tray", "omp.editor"}
+	if !reflect.DeepEqual(roles, want) {
+		t.Fatalf("expected direct dock children roles %v (no dock.wrap), got %v", want, roles)
+	}
+}

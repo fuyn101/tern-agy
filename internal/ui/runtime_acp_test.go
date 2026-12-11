@@ -380,25 +380,25 @@ func TestDisconnectedSegClickReconnectsAndAuthRecoveryFlow(t *testing.T) {
 	// 1. Unauthenticated startup surfaces both the auth recovery card and clickable `disconnected` Seg.
 	waitUntil(t, 2*time.Second, "auth recovery card and disconnected seg rendered", func() bool {
 		wv := inspectView(t, app.SnapshotView())
-		authCard := findWireNodeByID(wv.Dock, "dock.wrap.auth_recovery")
-		stateSeg := findWireNodeByID(wv.Dock, "dock.wrap.composer.bar.extras.state")
+		authCard := findWireNodeByID(wv.Dock, "dock.auth_recovery")
+		stateSeg := findWireNodeByID(wv.Dock, "dock.composer.bar.extras.state")
 		return authCard != nil && stateSeg != nil && stateSeg.P["text"] == "disconnected" &&
-			harness.hasRenderedNode("dock.wrap.auth_recovery.actions.authenticate")
+			harness.hasRenderedNode("dock.auth_recovery.actions.authenticate")
 	})
 
 	// 2. Clicking the Authenticate button in the auth recovery card invokes ACP `authenticate`
 	// and opens the session cleanly.
 	harness.sendEvent(map[string]any{
 		"ev":  "action",
-		"id":  "dock.wrap.auth_recovery.actions.authenticate",
+		"id":  "dock.auth_recovery.actions.authenticate",
 		"act": "click",
 	})
 	waitUntil(t, 2*time.Second, "authenticated and auth recovery card dismissed", func() bool {
 		wv := inspectView(t, app.SnapshotView())
 		rawLayer, _ := json.Marshal(wv.Layer)
 		return app.SessionID() == "auth-sess-1" &&
-			findWireNodeByID(wv.Dock, "dock.wrap.auth_recovery") == nil &&
-			!harness.hasRenderedNode("dock.wrap.auth_recovery") &&
+			findWireNodeByID(wv.Dock, "dock.auth_recovery") == nil &&
+			!harness.hasRenderedNode("dock.auth_recovery") &&
 			strings.Contains(string(rawLayer), "Signed in to Antigravity")
 	})
 	if got, _ := authMethodHit.Load().(string); got != "oauth-personal" {
@@ -414,24 +414,24 @@ func TestDisconnectedSegClickReconnectsAndAuthRecoveryFlow(t *testing.T) {
 	}
 	waitUntil(t, 2*time.Second, "auth recovery restored after logout", func() bool {
 		wv := inspectView(t, app.SnapshotView())
-		return findWireNodeByID(wv.Dock, "dock.wrap.auth_recovery") != nil &&
-			findWireNodeByID(wv.Dock, "dock.wrap.composer.bar.extras.state") != nil &&
-			harness.hasRenderedNode("dock.wrap.auth_recovery.actions.login")
+		return findWireNodeByID(wv.Dock, "dock.auth_recovery") != nil &&
+			findWireNodeByID(wv.Dock, "dock.composer.bar.extras.state") != nil &&
+			harness.hasRenderedNode("dock.auth_recovery.actions.login")
 	})
 
 	// 4. Clicking `agy acp --login` runs terminal login via RunAgyCLI and auto-reconnects.
 	harness.sendEvent(map[string]any{
 		"ev":  "action",
-		"id":  "dock.wrap.auth_recovery.actions.login",
+		"id":  "dock.auth_recovery.actions.login",
 		"act": "click",
 	})
 	waitUntil(t, 2*time.Second, "terminal login reconnected session", func() bool {
 		wv := inspectView(t, app.SnapshotView())
 		return loginCLICalls.Load() == 1 &&
 			app.SessionID() == "auth-sess-1" &&
-			findWireNodeByID(wv.Dock, "dock.wrap.auth_recovery") == nil &&
-			!harness.hasRenderedNode("dock.wrap.auth_recovery") &&
-			!harness.hasRenderedNode("dock.wrap.composer.bar.extras.state")
+			findWireNodeByID(wv.Dock, "dock.auth_recovery") == nil &&
+			!harness.hasRenderedNode("dock.auth_recovery") &&
+			!harness.hasRenderedNode("dock.composer.bar.extras.state")
 	})
 
 	// 5. Logout again, flip authed externally, and click the `disconnected` Seg directly to reconnect!
@@ -440,18 +440,18 @@ func TestDisconnectedSegClickReconnectsAndAuthRecoveryFlow(t *testing.T) {
 	}
 	waitUntil(t, 2*time.Second, "disconnected seg rendered again", func() bool {
 		wv := inspectView(t, app.SnapshotView())
-		return findWireNodeByID(wv.Dock, "dock.wrap.composer.bar.extras.state") != nil &&
-			harness.hasRenderedNode("dock.wrap.composer.bar.extras.state")
+		return findWireNodeByID(wv.Dock, "dock.composer.bar.extras.state") != nil &&
+			harness.hasRenderedNode("dock.composer.bar.extras.state")
 	})
 	authed.Store(true)
 	harness.sendEvent(map[string]any{
 		"ev":  "action",
-		"id":  "dock.wrap.composer.bar.extras.state",
+		"id":  "dock.composer.bar.extras.state",
 		"act": "click",
 	})
 	waitUntil(t, 2*time.Second, "clicking disconnected seg reconnected immediately", func() bool {
 		wv := inspectView(t, app.SnapshotView())
-		return app.SessionID() == "auth-sess-1" && findWireNodeByID(wv.Dock, "dock.wrap.composer.bar.extras.state") == nil
+		return app.SessionID() == "auth-sess-1" && findWireNodeByID(wv.Dock, "dock.composer.bar.extras.state") == nil
 	})
 }
 
@@ -579,7 +579,7 @@ func TestPersistedCustomTitlesPromptHistoryAndOpenResume(t *testing.T) {
 		t.Fatal(err)
 	}
 	wv1 := inspectView(t, app.SnapshotView())
-	ed1 := findWireNodeByID(wv1.Dock, "dock.wrap.composer.body.input")
+	ed1 := findWireNodeByID(wv1.Dock, "dock.composer.body.input")
 	if ed1 == nil || ed1.P["text"] != "earlier prompt two" {
 		t.Fatalf("expected Up to recall 'earlier prompt two', got %+v", ed1)
 	}
@@ -587,7 +587,7 @@ func TestPersistedCustomTitlesPromptHistoryAndOpenResume(t *testing.T) {
 		t.Fatal(err)
 	}
 	wv2 := inspectView(t, app.SnapshotView())
-	ed2 := findWireNodeByID(wv2.Dock, "dock.wrap.composer.body.input")
+	ed2 := findWireNodeByID(wv2.Dock, "dock.composer.body.input")
 	if ed2 == nil || ed2.P["text"] != "earlier prompt one" {
 		t.Fatalf("expected second Up to recall 'earlier prompt one', got %+v", ed2)
 	}
@@ -1092,7 +1092,7 @@ func TestWave2IntegratedEndToEndFlows(t *testing.T) {
 		t.Fatal(err)
 	}
 	wv2 := inspectView(t, app2.SnapshotView())
-	ed2 := findWireNodeByID(wv2.Dock, "dock.wrap.composer.body.input")
+	ed2 := findWireNodeByID(wv2.Dock, "dock.composer.body.input")
 	if ed2 == nil || ed2.P["text"] != "/logout" {
 		t.Fatalf("expected fresh NewApp Up key to recall latest persisted prompt '/logout', got %+v", ed2)
 	}

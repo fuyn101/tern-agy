@@ -25,11 +25,11 @@ const (
 	maxEmbeddedFileBytes  = 128 * 1024
 	maxImageAttachBytes   = 5 * 1024 * 1024
 
-	composerNodeID      = "dock.wrap.composer"
-	composerEditorID    = "dock.wrap.composer.body.input"
+	composerNodeID      = "dock.composer"
+	composerEditorID    = "dock.composer.body.input"
 	pickerNodeID        = "layer.picker"
-	questionsNodePrefix = "dock.wrap.questions."
-	elicPromptInputID   = "dock.wrap.elic_prompt.ans"
+	questionsNodePrefix = "dock.questions."
+	elicPromptInputID   = "dock.elic_prompt.ans"
 )
 
 var fallbackModeCycle = []string{"auto", "accept-edits", "plan", "default"}

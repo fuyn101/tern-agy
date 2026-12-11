@@ -395,9 +395,9 @@ func TestSubagentTrayPeekOpenTapeAndDismiss(t *testing.T) {
 	app.mu.Unlock()
 
 	view := app.SnapshotView()
-	wrap := regionElements(view.Dock)[0].Node()
+	dockChildren := regionElements(view.Dock)
 	actIdx, trayIdx := -1, -1
-	for i, ch := range wrap.Children {
+	for i, ch := range dockChildren {
 		role, _ := ch.Node().Props["role"].(string)
 		if role == "omp.hud.activity" {
 			actIdx = i
@@ -409,7 +409,7 @@ func TestSubagentTrayPeekOpenTapeAndDismiss(t *testing.T) {
 	if actIdx < 0 || trayIdx != actIdx+1 {
 		t.Fatalf("expected omp.tray right after omp.hud.activity, got actIdx=%d trayIdx=%d", actIdx, trayIdx)
 	}
-	trayNode := wrap.Children[trayIdx].Node()
+	trayNode := dockChildren[trayIdx].Node()
 	if quiet, _ := trayNode.Props["quiet"].(bool); !quiet {
 		t.Fatalf("expected quiet=true for settled tray, got %+v", trayNode.Props)
 	}

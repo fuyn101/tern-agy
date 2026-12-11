@@ -613,7 +613,7 @@ func TestCompletionLocalCommandsLiveACPAndSkills(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if gotFocus := app.FocusSyncForTest(); gotFocus != "dock.wrap.composer.body.input" {
+	if gotFocus := app.FocusSyncForTest(); gotFocus != "dock.composer.body.input" {
 		t.Fatalf("autocomplete popup must not steal editor focus, got %q", gotFocus)
 	}
 	wv := inspectView(t, app.SnapshotView())
@@ -622,8 +622,8 @@ func TestCompletionLocalCommandsLiveACPAndSkills(t *testing.T) {
 		t.Fatalf("expected layer.complete overlay in Layer, got %+v", wv.Layer)
 	}
 	anchor, _ := ov.P["anchor"].(map[string]any)
-	if anchor["node"] != "dock.wrap.composer" || anchor["side"] != "above" {
-		t.Fatalf("expected overlay anchored above dock.wrap.composer, got %+v", anchor)
+	if anchor["node"] != "dock.composer" || anchor["side"] != "above" {
+		t.Fatalf("expected overlay anchored above dock.composer, got %+v", anchor)
 	}
 
 	// Tab accepts `/ship-it ` into composer and closes overlay without submitting.
@@ -634,7 +634,7 @@ func TestCompletionLocalCommandsLiveACPAndSkills(t *testing.T) {
 	if findWireNodeByID(wvAfter.Layer, "layer.complete") != nil {
 		t.Fatal("expected completion overlay to close after Tab")
 	}
-	ed := findWireNodeByID(wvAfter.Dock, "dock.wrap.composer.body.input")
+	ed := findWireNodeByID(wvAfter.Dock, "dock.composer.body.input")
 	if ed == nil || ed.P["text"] != "/ship-it " {
 		t.Fatalf("expected composer text '/ship-it ', got %+v", ed)
 	}
@@ -877,11 +877,11 @@ func TestRunTSPImmediateWarmupZeroStylesheetAndLivePreferenceSync(t *testing.T) 
 	// 2. While `session/new` is still warming up in the background, the initial
 	// frame is already rendered, composer editor has focus, and native typing works!
 	waitUntil(t, 2*time.Second, "initial composer focus during warmup", func() bool {
-		return harness.focusCountSince(0, "dock.wrap.composer.body.input") > 0
+		return harness.focusCountSince(0, "dock.composer.body.input") > 0
 	})
 	harness.sendEvent(map[string]any{
 		"ev":     "edit",
-		"id":     "dock.wrap.composer.body.input",
+		"id":     "dock.composer.body.input",
 		"from":   0,
 		"to":     0,
 		"text":   "draft while warming",
@@ -890,7 +890,7 @@ func TestRunTSPImmediateWarmupZeroStylesheetAndLivePreferenceSync(t *testing.T) 
 	})
 	waitUntil(t, 2*time.Second, "composer text update while session warms up", func() bool {
 		wv := inspectView(t, app.SnapshotView())
-		ed := findWireNodeByID(wv.Dock, "dock.wrap.composer.body.input")
+		ed := findWireNodeByID(wv.Dock, "dock.composer.body.input")
 		return ed != nil && ed.P["text"] == "draft while warming"
 	})
 
@@ -898,7 +898,7 @@ func TestRunTSPImmediateWarmupZeroStylesheetAndLivePreferenceSync(t *testing.T) 
 	// - `omp.composer.send` MUST be `kbd` (never `button`, which caused overlapping circle + keycap pill!)
 	// - `omp.welcome` MUST include `omp.welcome.mark` and never use transient 9s fade-out `omp.welcome.tip`!
 	wvInitial := inspectView(t, app.SnapshotView())
-	sendNode := findWireNodeByID(wvInitial.Dock, "dock.wrap.composer.bar.send")
+	sendNode := findWireNodeByID(wvInitial.Dock, "dock.composer.bar.send")
 	if sendNode == nil || sendNode.K != tern.KindKbd || sendNode.P["role"] != "omp.composer.send" {
 		t.Fatalf("omp.composer.send must be KindKbd (matching real omp), got %+v", sendNode)
 	}
@@ -933,14 +933,14 @@ func TestRunTSPImmediateWarmupZeroStylesheetAndLivePreferenceSync(t *testing.T) 
 	app.SetOptionByUser("thought_level", "xhigh")
 	waitUntil(t, 2*time.Second, "xhigh effort applied", func() bool {
 		wv := inspectView(t, app.SnapshotView())
-		eff := findWireNodeByID(wv.Dock, "dock.wrap.composer.bar.model.effort")
+		eff := findWireNodeByID(wv.Dock, "dock.composer.bar.model.effort")
 		return eff != nil && eff.P["level"] == "xhigh"
 	})
 
 	app.SetOptionByUser("model", "claude-opus-4-6")
 	waitUntil(t, 2*time.Second, "clamped high effort on 3-tier model", func() bool {
 		wv := inspectView(t, app.SnapshotView())
-		eff := findWireNodeByID(wv.Dock, "dock.wrap.composer.bar.model.effort")
+		eff := findWireNodeByID(wv.Dock, "dock.composer.bar.model.effort")
 		plain := tern.Plain(app.SnapshotView(), 120)
 		return strings.Contains(plain, "Opus 4.6") && eff != nil && eff.P["level"] == "high"
 	})
@@ -948,7 +948,7 @@ func TestRunTSPImmediateWarmupZeroStylesheetAndLivePreferenceSync(t *testing.T) 
 	app.SetOptionByUser("model", "Orchestrator")
 	waitUntil(t, 2*time.Second, "effort chip hidden on non-thinking Orchestrator model", func() bool {
 		wv := inspectView(t, app.SnapshotView())
-		return findWireNodeByID(wv.Dock, "dock.wrap.composer.bar.model.effort") == nil
+		return findWireNodeByID(wv.Dock, "dock.composer.bar.model.effort") == nil
 	})
 
 	// Shift+Tab cycles real available modes ("plan" -> "default") and losslessly updates settings.json.
@@ -1104,19 +1104,19 @@ func TestStrictEightLocalCommandsAndFullACPPassthrough(t *testing.T) {
 	if err := app.HandleKey(tern.Key{Name: "?", Text: "?"}); err != nil {
 		t.Fatal(err)
 	}
-	if app.FocusSyncForTest() != "dock.wrap.composer.body.input" {
+	if app.FocusSyncForTest() != "dock.composer.body.input" {
 		t.Fatalf("`?` shortcuts hint must not steal composer focus, got %q", app.FocusSyncForTest())
 	}
 	wv := inspectView(t, app.SnapshotView())
-	if findWireNodeByID(wv.Dock, "dock.wrap.shortcuts_hint") == nil {
-		t.Fatal("expected dock.wrap.shortcuts_hint card when `?` pressed on empty composer")
+	if findWireNodeByID(wv.Dock, "dock.shortcuts_hint") == nil {
+		t.Fatal("expected dock.shortcuts_hint card when `?` pressed on empty composer")
 	}
 	// Typing dismisses shortcuts hint and inserts directly into composer.
 	if err := app.HandleKey(tern.Key{Name: "h", Text: "h"}); err != nil {
 		t.Fatal(err)
 	}
 	wvTyped := inspectView(t, app.SnapshotView())
-	if findWireNodeByID(wvTyped.Dock, "dock.wrap.shortcuts_hint") != nil {
+	if findWireNodeByID(wvTyped.Dock, "dock.shortcuts_hint") != nil {
 		t.Fatal("expected shortcuts hint to auto-dismiss when user starts typing")
 	}
 
@@ -1136,7 +1136,7 @@ func TestStrictEightLocalCommandsAndFullACPPassthrough(t *testing.T) {
 // TestLayerRootPickerAndStrictFocusReturn verifies that `/model`, `/effort`,
 // `/mode`, and `/resume` mount native `ui.Picker` directly at the `Layer` root
 // (never wrapped in `ui.Overlay`), filter items cleanly, and immediately emit
-// `sf.Focus("dock.wrap.composer.body.input")` when closed or confirmed.
+// `sf.Focus("dock.composer.body.input")` when closed or confirmed.
 func TestLayerRootPickerAndStrictFocusReturn(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -1304,7 +1304,7 @@ func TestLayerRootPickerAndStrictFocusReturn(t *testing.T) {
 		}
 	}
 	wvFiltered := inspectView(t, app.SnapshotView())
-	ed := findWireNodeByID(wvFiltered.Dock, "dock.wrap.composer.body.input")
+	ed := findWireNodeByID(wvFiltered.Dock, "dock.composer.body.input")
 	if ed == nil || (ed.P["text"] != nil && ed.P["text"] != "") {
 		t.Fatalf("picker typing leaked into composer editor: %+v", ed)
 	}
@@ -1315,8 +1315,8 @@ func TestLayerRootPickerAndStrictFocusReturn(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitUntil(t, 2*time.Second, "focus returned to composer after /model pick", func() bool {
-		return app.FocusSyncForTest() == "dock.wrap.composer.body.input" &&
-			harness.focusCountSince(focusIdxBeforeClose, "dock.wrap.composer.body.input") > 0
+		return app.FocusSyncForTest() == "dock.composer.body.input" &&
+			harness.focusCountSince(focusIdxBeforeClose, "dock.composer.body.input") > 0
 	})
 
 	// 2. Open `/resume` picker, then test native `activate` event to load "saved-beta" and return focus.
@@ -1345,8 +1345,8 @@ func TestLayerRootPickerAndStrictFocusReturn(t *testing.T) {
 		t.Fatal("timed out waiting for session/load saved-beta")
 	}
 	waitUntil(t, 2*time.Second, "focus returned to composer after /resume activate", func() bool {
-		return app.FocusSyncForTest() == "dock.wrap.composer.body.input" &&
-			harness.focusCountSince(focusIdxBeforeResume, "dock.wrap.composer.body.input") > 0
+		return app.FocusSyncForTest() == "dock.composer.body.input" &&
+			harness.focusCountSince(focusIdxBeforeResume, "dock.composer.body.input") > 0
 	})
 }
 
@@ -1610,14 +1610,14 @@ func TestNativeTranscriptStreamComponentsAndInPlaceToolAsk(t *testing.T) {
 	if wvPerm.Layer != nil {
 		t.Fatalf("expected nil Layer during in-place ToolAsk, got %+v", wvPerm.Layer)
 	}
-	for _, child := range wvPerm.Dock[0].C {
+	for _, child := range wvPerm.Dock {
 		tail := wireKeyOrTail(child)
 		if tail != "activity" && tail != "plan_row" && tail != "composer" {
 			t.Fatalf("unexpected duplicate Dock node during ToolAsk: id=%s kind=%s", child.ID, child.K)
 		}
 	}
 	// Verify running composer stop control is KindText (`omp.composer.stop`), matching real `omp`!
-	stopNode := findWireNodeByID(wvPerm.Dock, "dock.wrap.composer.bar.stop")
+	stopNode := findWireNodeByID(wvPerm.Dock, "dock.composer.bar.stop")
 	if stopNode == nil || stopNode.K != tern.KindText || stopNode.P["role"] != "omp.composer.stop" || stopNode.P["tone"] != "error" {
 		t.Fatalf("omp.composer.stop must be KindText with tone=error (matching real omp), got %+v", stopNode)
 	}
@@ -1630,7 +1630,7 @@ func TestNativeTranscriptStreamComponentsAndInPlaceToolAsk(t *testing.T) {
 		"act": "always",
 	})
 	waitUntil(t, 2*time.Second, "focus returned after ToolAsk action", func() bool {
-		return harness.focusCountSince(focusIdx1, "dock.wrap.composer.body.input") > 0
+		return harness.focusCountSince(focusIdx1, "dock.composer.body.input") > 0
 	})
 
 	// Wait for permission #2 (`tc_cmd_2`) and approve via keyboard `'y'`.
@@ -1648,7 +1648,7 @@ func TestNativeTranscriptStreamComponentsAndInPlaceToolAsk(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitUntil(t, 2*time.Second, "focus returned after keyboard 'y' approval", func() bool {
-		return harness.focusCountSince(focusIdx2, "dock.wrap.composer.body.input") > 0
+		return harness.focusCountSince(focusIdx2, "dock.composer.body.input") > 0
 	})
 
 	// While waiting for the post-tool assistant reply, verify inline followup working row appears,
@@ -1682,10 +1682,10 @@ func wireKeyOrTail(w tern.WireNode) string {
 
 // TestUnwrappedDockQuestionsElicitationAndFocusReturn verifies that structured
 // interviews (`elicitation/create` / `ask_question`) mount native `ui.Questions`
-// directly in `Dock` (`dock.wrap.questions`, NOT wrapped in `ui.Card`), support
+// directly in `Dock` (`dock.questions`, NOT wrapped in `ui.Card`), support
 // `<id>.other` custom inputs, split long headlines cleanly, record Q&A summary pairs,
-// handle plain-text elicitations (`dock.wrap.elic_prompt.ans`), and immediately
-// restore focus to `dock.wrap.composer.body.input` on finish or cancel.
+// handle plain-text elicitations (`dock.elic_prompt.ans`), and immediately
+// restore focus to `dock.composer.body.input` on finish or cancel.
 func TestUnwrappedDockQuestionsElicitationAndFocusReturn(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -1857,29 +1857,28 @@ func TestUnwrappedDockQuestionsElicitationAndFocusReturn(t *testing.T) {
 
 	app.SubmitPrompt("/grill-me architecture")
 
-	// 1. Verify native `ui.Questions` is mounted directly under `dock.wrap` (`dock.wrap.questions`)
-	// above `dock.wrap.composer` WITHOUT being wrapped in any `ui.Card`!
-	waitUntil(t, 2*time.Second, "unwrapped dock.wrap.questions mounted and rendered", func() bool {
+	// 1. Verify native `ui.Questions` is mounted directly under `dock.wrap` (`dock.questions`)
+	// above `dock.composer` WITHOUT being wrapped in any `ui.Card`!
+	waitUntil(t, 2*time.Second, "unwrapped dock.questions mounted and rendered", func() bool {
 		wv := inspectView(t, app.SnapshotView())
-		return findWireNodeByID(wv.Dock, "dock.wrap.questions") != nil &&
-			harness.hasRenderedNode("dock.wrap.questions") &&
-			harness.hasRenderedNode("dock.wrap.questions.q1.other")
+		return findWireNodeByID(wv.Dock, "dock.questions") != nil &&
+			harness.hasRenderedNode("dock.questions") &&
+			harness.hasRenderedNode("dock.questions.q1.other")
 	})
 	wvQ := inspectView(t, app.SnapshotView())
-	wrap := wvQ.Dock[0]
-	qNode := findWireNodeByID(wrap.C, "dock.wrap.questions")
+	qNode := findWireNodeByID(wvQ.Dock, "dock.questions")
 	if qNode == nil || qNode.K != tern.KindQuestions || qNode.P["variant"] != "steps" {
-		t.Fatalf("expected unwrapped KindQuestions (steps) at dock.wrap.questions, got %+v", qNode)
+		t.Fatalf("expected unwrapped KindQuestions (steps) at dock.questions, got %+v", qNode)
 	}
-	// Verify direct parent is `dock.wrap` (zero `ui.Card` wrapper around `ui.Questions`).
+	// Verify direct parent is `dock` (zero `ui.Card` or `dock.wrap` wrapper around `ui.Questions`).
 	foundDirectUnderWrap := false
-	for _, child := range wrap.C {
-		if child.ID == "dock.wrap.questions" {
+	for _, child := range wvQ.Dock {
+		if child.ID == "dock.questions" {
 			foundDirectUnderWrap = true
 		}
 	}
 	if !foundDirectUnderWrap {
-		t.Fatalf("ui.Questions must be a direct child of dock.wrap without Card chrome, got wrap children: %+v", wrap.C)
+		t.Fatalf("ui.Questions must be a direct child of dock without Card chrome, got dock children: %+v", wvQ.Dock)
 	}
 
 	// Verify long `(Recommended) Headline: Detail` was split cleanly without truncation.
@@ -1891,27 +1890,27 @@ func TestUnwrappedDockQuestionsElicitationAndFocusReturn(t *testing.T) {
 		t.Fatalf("expected clean headline/detail split, got label=%v detail=%v", c0Map["label"], c0Map["detail"])
 	}
 
-	// Verify `<id>.other` child `ui.Input` exists (`dock.wrap.questions.q1.other`).
-	if otherIn := findWireNodeByID(qNode.C, "dock.wrap.questions.q1.other"); otherIn == nil || otherIn.K != tern.KindInput {
-		t.Fatalf("expected dock.wrap.questions.q1.other Input child, got %+v", qNode.C)
+	// Verify `<id>.other` child `ui.Input` exists (`dock.questions.q1.other`).
+	if otherIn := findWireNodeByID(qNode.C, "dock.questions.q1.other"); otherIn == nil || otherIn.K != tern.KindInput {
+		t.Fatalf("expected dock.questions.q1.other Input child, got %+v", qNode.C)
 	}
 
 	// Advance step 0 (which pre-selected Recommended "native") via native `"next"` action,
-	// type a custom write-in answer into `dock.wrap.questions.q1.other`, and submit!
+	// type a custom write-in answer into `dock.questions.q1.other`, and submit!
 	harness.sendEvent(map[string]any{
 		"ev":  "action",
-		"id":  "dock.wrap.questions",
+		"id":  "dock.questions",
 		"act": "next",
 	})
 	waitUntil(t, 2*time.Second, "step 1 active", func() bool {
 		wv := inspectView(t, app.SnapshotView())
-		qn := findWireNodeByID(wv.Dock, "dock.wrap.questions")
+		qn := findWireNodeByID(wv.Dock, "dock.questions")
 		return qn != nil && qn.P["step"] == float64(1)
 	})
 
 	harness.sendEvent(map[string]any{
 		"ev":     "edit",
-		"id":     "dock.wrap.questions.q1.other",
+		"id":     "dock.questions.q1.other",
 		"from":   0,
 		"to":     0,
 		"text":   "zero !important hacks",
@@ -1919,13 +1918,13 @@ func TestUnwrappedDockQuestionsElicitationAndFocusReturn(t *testing.T) {
 		"len":    0,
 	})
 	waitUntil(t, 2*time.Second, "q1.other focus target", func() bool {
-		return app.FocusSyncForTest() == "dock.wrap.questions.q1.other"
+		return app.FocusSyncForTest() == "dock.questions.q1.other"
 	})
 
 	focusBeforeSubmit := len(harness.focusHistory())
 	harness.sendEvent(map[string]any{
 		"ev":  "action",
-		"id":  "dock.wrap.questions",
+		"id":  "dock.questions",
 		"act": "submit",
 	})
 
@@ -1944,10 +1943,10 @@ func TestUnwrappedDockQuestionsElicitationAndFocusReturn(t *testing.T) {
 		t.Fatalf("unexpected elicitation answers: %+v", contentMap)
 	}
 
-	// Wait for elicitation #2 (non-choice plain text prompt row `dock.wrap.elic_prompt.ans`),
+	// Wait for elicitation #2 (non-choice plain text prompt row `dock.elic_prompt.ans`),
 	// then press `Escape` to decline and verify immediate focus return to main composer editor!
 	waitUntil(t, 2*time.Second, "plain text elicitation prompt focused", func() bool {
-		return app.FocusSyncForTest() == "dock.wrap.elic_prompt.ans"
+		return app.FocusSyncForTest() == "dock.elic_prompt.ans"
 	})
 	if err := app.HandleKey(tern.Key{Name: "escape"}); err != nil {
 		t.Fatal(err)
@@ -1963,8 +1962,8 @@ func TestUnwrappedDockQuestionsElicitationAndFocusReturn(t *testing.T) {
 	}
 
 	waitUntil(t, 2*time.Second, "strict focus return to composer editor after elicitation", func() bool {
-		return app.FocusSyncForTest() == "dock.wrap.composer.body.input" &&
-			harness.focusCountSince(focusBeforeSubmit, "dock.wrap.composer.body.input") > 0
+		return app.FocusSyncForTest() == "dock.composer.body.input" &&
+			harness.focusCountSince(focusBeforeSubmit, "dock.composer.body.input") > 0
 	})
 
 	// Transcript `ask_question` summary should display both answered questions cleanly.
@@ -2081,7 +2080,7 @@ func TestClipboardPasteImageThumbnailsAnnotateAndBangShell(t *testing.T) {
 
 	waitUntil(t, 2*time.Second, "2 image thumbnails attached with Session.Blob upload", func() bool {
 		wv := inspectView(t, app.SnapshotView())
-		chips := findWireNodeByID(wv.Dock, "dock.wrap.composer.attachments")
+		chips := findWireNodeByID(wv.Dock, "dock.composer.attachments")
 		return chips != nil && len(chips.C) == 2 && chips.C[0].P["blob"] != nil && chips.C[0].P["blob"] != "" &&
 			harness.hasRenderedNode(chips.C[0].ID)
 	})
@@ -2089,7 +2088,7 @@ func TestClipboardPasteImageThumbnailsAnnotateAndBangShell(t *testing.T) {
 		t.Fatal(err)
 	}
 	wvOne := inspectView(t, app.SnapshotView())
-	chipsOne := findWireNodeByID(wvOne.Dock, "dock.wrap.composer.attachments")
+	chipsOne := findWireNodeByID(wvOne.Dock, "dock.composer.attachments")
 	if chipsOne == nil || len(chipsOne.C) != 1 {
 		t.Fatalf("expected Backspace on empty composer to remove last attached image, got %+v", chipsOne)
 	}
@@ -2121,7 +2120,7 @@ func TestClipboardPasteImageThumbnailsAnnotateAndBangShell(t *testing.T) {
 	app.HandleClipboardPaste(false)
 
 	wvReady := inspectView(t, app.SnapshotView())
-	ed := findWireNodeByID(wvReady.Dock, "dock.wrap.composer.body.input")
+	ed := findWireNodeByID(wvReady.Dock, "dock.composer.body.input")
 	if ed == nil || !strings.Contains(ed.P["text"].(string), "Check @notes.txt") {
 		t.Fatalf("expected pasted text + @notes.txt in composer, got %+v", ed)
 	}
@@ -2159,7 +2158,7 @@ func TestClipboardPasteImageThumbnailsAnnotateAndBangShell(t *testing.T) {
 	app.SubmitPrompt(sleepCmd)
 	waitUntil(t, 2*time.Second, "long !<cmd> running", func() bool {
 		wv := inspectView(t, app.SnapshotView())
-		return findWireNodeByID(wv.Dock, "dock.wrap.composer.bar.stop") != nil
+		return findWireNodeByID(wv.Dock, "dock.composer.bar.stop") != nil
 	})
 	if err := app.HandleKey(tern.Key{Name: "escape"}); err != nil {
 		t.Fatal(err)
@@ -2518,9 +2517,9 @@ func TestRestoredNativeClientCommandsInlineCardsAndPickers(t *testing.T) {
 	}
 	waitUntil(t, 2*time.Second, "/audit-perf inserted and composer refocused", func() bool {
 		wv := inspectView(t, app.SnapshotView())
-		ed := findWireNodeByID(wv.Dock, "dock.wrap.composer.body.input")
+		ed := findWireNodeByID(wv.Dock, "dock.composer.body.input")
 		return ed != nil && ed.P["text"] == "/audit-perf " &&
-			harness.focusCountSince(focusBeforePick, "dock.wrap.composer.body.input") > 0
+			harness.focusCountSince(focusBeforePick, "dock.composer.body.input") > 0
 	})
 
 	// Confirm zero local client commands leaked to `session/prompt`.

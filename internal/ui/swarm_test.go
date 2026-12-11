@@ -369,7 +369,7 @@ func TestSwarmWorkspaceCommandsShortcutsAndViews(t *testing.T) {
 	if findNode(view.Layer, func(n tern.Node) bool { return n.Props["role"] == "tagy.swarm.workspace" }) != nil {
 		t.Fatal("expected Alt+S to close Swarm Workspace")
 	}
-	if app.FocusSyncForTest() != "dock.wrap.composer.body.input" {
+	if app.FocusSyncForTest() != "dock.composer.body.input" {
 		t.Fatalf("expected composer focus restored after closing Swarm Workspace, got %q", app.FocusSyncForTest())
 	}
 
@@ -459,7 +459,7 @@ func TestSwarmWorkspaceTSPWiredEndToEndAndLightbox(t *testing.T) {
 
 	// Wait for initial session load and swarm dock rendering over TSP wire.
 	waitUntil(t, 4*time.Second, "session connected & swarm dock rendered", func() bool {
-		return app.SessionID() == sid && h.hasRenderedNode("dock.wrap.swarm_dock")
+		return app.SessionID() == sid && h.hasRenderedNode("dock.swarm_dock")
 	})
 
 	// Open Swarm Workspace via Alt+S -> Overview renders hero, threads & screenshot timeline.
@@ -511,7 +511,7 @@ func TestSwarmWorkspaceTSPWiredEndToEndAndLightbox(t *testing.T) {
 	waitUntil(t, 3*time.Second, "workspace closed cleanly and focus returned over TSP wire", func() bool {
 		v := app.SnapshotView()
 		return findNode(v.Layer, func(n tern.Node) bool { return n.Props["role"] == "tagy.swarm.workspace" }) == nil &&
-			h.focusCountSince(focusBeforeClose, "dock.wrap.composer.body.input") > 0
+			h.focusCountSince(focusBeforeClose, "dock.composer.body.input") > 0
 	})
 }
 

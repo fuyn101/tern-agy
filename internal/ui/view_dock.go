@@ -62,13 +62,7 @@ func (a *App) buildDockRegionLocked() tern.Nodes {
 	}
 
 	dock = append(dock, a.buildComposerNodeLocked())
-	return tern.Nodes{
-		ui.Col{
-			Common:   ui.Common{Key: "wrap"},
-			Gap:      ui.GapNone,
-			Children: dock,
-		},
-	}
+	return dock
 }
 
 func (a *App) buildPlanNodesLocked() (hud tern.Element, full tern.Element) {
