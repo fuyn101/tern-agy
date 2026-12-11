@@ -231,7 +231,7 @@ func TestEditorMediaBangQueueAndSendToAI(t *testing.T) {
 
 	// 2. Completing the active turn dequeues the IsBang entry and dispatches
 	// RunBangShellCommand instead of executeTurn.
-	app.finishTurnLocked(firstTurn, &acp.PromptResult{StopReason: "end_turn"}, nil, 50*time.Millisecond)
+	app.finishPromptLocked(promptLaunch{Turn: firstTurn}, &acp.PromptResult{StopReason: "end_turn"}, nil, 50*time.Millisecond)
 
 	waitForCondition(t, 8*time.Second, "queued bang command completion", func() bool {
 		app.mu.Lock()

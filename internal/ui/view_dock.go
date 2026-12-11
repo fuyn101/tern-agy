@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/XYZ1024-alt/tern-agy/internal/acp"
 	"github.com/stencil-hq/tern-sdk/go/tern"
 	"github.com/stencil-hq/tern-sdk/go/tern/ui"
 )
@@ -28,25 +29,24 @@ func (a *App) buildDockRegionLocked() tern.Nodes {
 	}
 
 	wNode := a.buildWorkingLineLocked()
-	switch {
-	case wNode != nil && planHUD != nil:
+	trayNode, hasTrayCards := a.buildSubagentTrayLocked()
+	var activityKids []tern.Element
+	if wNode != nil {
+		activityKids = append(activityKids, wNode)
+	}
+	if planHUD != nil {
+		activityKids = append(activityKids, planHUD)
+	}
+	if len(activityKids) > 0 || hasTrayCards {
 		dock = append(dock, ui.Row{
 			Common:   ui.Common{Key: "activity", Role: "omp.hud.activity"},
+			Gap:      ui.GapSM,
 			Align:    ui.AlignCenter,
-			Children: ui.Nodes(wNode, planHUD),
+			Children: activityKids,
 		})
-	case planHUD != nil:
-		dock = append(dock, ui.Row{
-			Common:   ui.Common{Key: "activity", Role: "omp.hud.activity"},
-			Align:    ui.AlignCenter,
-			Children: ui.Nodes(planHUD),
-		})
-	case wNode != nil:
-		dock = append(dock, ui.Row{
-			Common:   ui.Common{Key: "activity", Role: "omp.hud.activity"},
-			Align:    ui.AlignCenter,
-			Children: ui.Nodes(wNode),
-		})
+	}
+	if trayNode != nil {
+		dock = append(dock, trayNode)
 	}
 
 	if hintNode := a.buildShortcutsHintLocked(); hintNode != nil {
@@ -75,35 +75,12 @@ func (a *App) buildPlanNodesLocked() (hud tern.Element, full tern.Element) {
 	if len(a.plan) == 0 {
 		return nil, nil
 	}
-	hasOpen := false
-	var todos []ui.Todo
-	for i, p := range a.plan {
-		st := ui.TodoPending
-		switch p.Status {
-		case "completed", "done":
-			st = ui.TodoDone
-		case "in_progress", "active":
-			st = ui.TodoActive
-			hasOpen = true
-		case "dropped", "skipped", "cancelled":
-			st = ui.TodoDropped
-		default:
-			hasOpen = true
-		}
-		todos = append(todos, ui.Todo{
-			ID:     strconv.Itoa(i),
-			Text:   ui.T(p.Content),
-			Status: st,
-		})
+	phases, hasOpen := buildPlanPhases(a.plan)
+	if len(phases) == 0 {
+		return nil, nil
 	}
 	if !hasOpen && !a.showPlan && !a.expandAll {
 		return nil, nil
-	}
-	togglePlan := func(*tern.Activate) {
-		a.mu.Lock()
-		a.showPlan = !a.showPlan
-		a.mu.Unlock()
-		a.requestRedraw()
 	}
 	if a.showPlan || a.expandAll {
 		return nil, ui.Row{
@@ -112,25 +89,193 @@ func (a *App) buildPlanNodesLocked() (hud tern.Element, full tern.Element) {
 			Children: ui.Nodes(
 				ui.Checklist{
 					Common: ui.Common{
-						Key:        "plan",
-						Grow:       1,
-						OnActivate: togglePlan,
+						Key:  "plan",
+						Grow: 1,
 					},
 					Mode:   ui.ChecklistFull,
-					Phases: []ui.Phase{{ID: "plan", Title: ui.T("Plan"), Items: todos}},
+					Phases: phases,
 				},
 			),
 		}
 	}
+	// Keep `omp.hud.todo` mounted as native `ChecklistHUD` so clicking the pill
+	// opens Tern's floating `.sf-ck-pop` popover above the pill (matching `omp`),
+	// auto-folding completed phases into full-ring `done/total` summary rows.
 	return ui.Checklist{
 		Common: ui.Common{
-			Key:        "todo",
-			Role:       "omp.hud.todo",
-			OnActivate: togglePlan,
+			Key:  "todo",
+			Role: "omp.hud.todo",
 		},
 		Mode:   ui.ChecklistHUD,
-		Phases: []ui.Phase{{ID: "plan", Title: ui.T("Plan"), Items: todos}},
+		Phases: phases,
 	}, nil
+}
+
+func buildPlanPhases(entries []acp.PlanEntry) ([]ui.Phase, bool) {
+	type parsedItem struct {
+		phase string
+		text  string
+		note  string
+		state ui.TodoState
+	}
+	items := make([]parsedItem, 0, len(entries))
+	hasExplicitPhase := false
+	hasOpen := false
+	for _, p := range entries {
+		st := ui.TodoPending
+		switch strings.ToLower(strings.TrimSpace(p.Status)) {
+		case "completed", "done":
+			st = ui.TodoDone
+		case "in_progress", "active":
+			st = ui.TodoActive
+			hasOpen = true
+		case "dropped", "skipped", "cancelled":
+			st = ui.TodoDropped
+		case "failed", "blocked", "error":
+			st = ui.TodoBlocked
+			hasOpen = true
+		default:
+			hasOpen = true
+		}
+		ph := strings.TrimSpace(p.Phase)
+		if ph != "" {
+			hasExplicitPhase = true
+		}
+		items = append(items, parsedItem{
+			phase: ph,
+			text:  p.DisplayText(),
+			note:  strings.TrimSpace(p.Note),
+			state: st,
+		})
+	}
+	if len(items) == 0 {
+		return nil, false
+	}
+
+	if !hasExplicitPhase {
+		inferred := make([]string, len(items))
+		stripped := make([]string, len(items))
+		counts := make(map[string]int)
+		structured := false
+		for i, it := range items {
+			ph, rest, isStruct := splitPlanPhasePrefix(it.text)
+			if ph != "" && rest != "" {
+				inferred[i] = ph
+				stripped[i] = rest
+				counts[ph]++
+				if isStruct {
+					structured = true
+				}
+			}
+		}
+		hasShared := false
+		for _, c := range counts {
+			if c >= 2 {
+				hasShared = true
+				break
+			}
+		}
+		if len(counts) >= 2 && (structured || hasShared) {
+			for i := range items {
+				if inferred[i] != "" {
+					items[i].phase = inferred[i]
+					items[i].text = stripped[i]
+				}
+			}
+			hasExplicitPhase = true
+		}
+	}
+
+	if !hasExplicitPhase {
+		todos := make([]ui.Todo, 0, len(items))
+		for i, it := range items {
+			todo := ui.Todo{
+				ID:     strconv.Itoa(i),
+				Text:   ui.T(it.text),
+				Status: it.state,
+			}
+			if it.note != "" {
+				todo.Note = ui.T(it.note)
+			}
+			todos = append(todos, todo)
+		}
+		return []ui.Phase{{ID: "plan", Items: todos}}, hasOpen
+	}
+
+	var phases []ui.Phase
+	phaseIdx := make(map[string]int)
+	for i, it := range items {
+		title := firstNonEmptyStr(it.phase, "Tasks")
+		key := strings.ToLower(title)
+		idx, ok := phaseIdx[key]
+		if !ok {
+			idx = len(phases)
+			phaseIdx[key] = idx
+			pid := sanitizeKey(key)
+			if pid == "" {
+				pid = fmt.Sprintf("phase_%d", idx)
+			}
+			phases = append(phases, ui.Phase{
+				ID:    "phase_" + pid,
+				Title: ui.T(title),
+			})
+		}
+		todo := ui.Todo{
+			ID:     strconv.Itoa(i),
+			Text:   ui.T(it.text),
+			Status: it.state,
+		}
+		if it.note != "" {
+			todo.Note = ui.T(it.note)
+		}
+		phases[idx].Items = append(phases[idx].Items, todo)
+	}
+	return phases, hasOpen
+}
+
+func splitPlanPhasePrefix(text string) (phase, rest string, structured bool) {
+	s := strings.TrimSpace(text)
+	if s == "" {
+		return "", "", false
+	}
+	if strings.HasPrefix(s, "[") {
+		if end := strings.Index(s, "]"); end > 1 {
+			ph := strings.TrimSpace(s[1:end])
+			rem := strings.TrimSpace(strings.TrimLeft(s[end+1:], ":-—–/：|"))
+			if len([]rune(ph)) >= 1 && len([]rune(ph)) <= 40 && rem != "" {
+				return ph, rem, true
+			}
+		}
+	}
+	for _, sep := range []string{": ", "： ", "：", " — ", " / ", " | "} {
+		idx := strings.Index(s, sep)
+		if idx <= 0 {
+			continue
+		}
+		ph := strings.TrimSpace(s[:idx])
+		rem := strings.TrimSpace(s[idx+len(sep):])
+		rlen := len([]rune(ph))
+		if rlen < 2 || rlen > 40 || rem == "" || strings.Contains(ph, "://") {
+			continue
+		}
+		return ph, rem, looksLikeStructuredPhaseTitle(ph)
+	}
+	return "", "", false
+}
+
+func looksLikeStructuredPhaseTitle(ph string) bool {
+	lower := strings.ToLower(strings.TrimSpace(ph))
+	for _, pfx := range []string{"phase ", "stage ", "part ", "step ", "section ", "阶段", "第"} {
+		if strings.HasPrefix(lower, pfx) {
+			return true
+		}
+	}
+	for _, roman := range []string{"i. ", "ii. ", "iii. ", "iv. ", "v. ", "vi. ", "vii. ", "viii. "} {
+		if strings.HasPrefix(lower, roman) {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *App) buildShortcutsHintLocked() tern.Element {
@@ -169,6 +314,8 @@ func (a *App) buildShortcutsHintLocked() tern.Element {
 				Layout: ui.KVInline,
 				Items: []ui.Pair{
 					pair("Enter / Shift+Enter", "send / newline"),
+					pair("Ctrl+P", "switch model & thinking effort"),
+					pair("Alt+M", "steer mid-turn / flip queue mode"),
 					pair("Shift+Tab", "cycle mode"),
 					pair("Ctrl+V / Alt+V", "paste / image"),
 					pair("Ctrl+O", "expand traces & tools"),
@@ -222,6 +369,30 @@ func (a *App) buildQueueNodeLocked() tern.Element {
 					Title: fmt.Sprintf("%d messages queued", len(a.queue)),
 				},
 				Text: fmt.Sprintf("%d queued", len(a.queue)),
+			})
+		}
+		if q.SendWhenUnblocked {
+			rowKids = append(rowKids, ui.Badge{
+				Common: ui.Common{
+					Key:   "steer_wait",
+					Tone:  ui.ToneAccent,
+					Title: "Will steer the running turn right after pending approval closes",
+				},
+				Text: "after approval",
+			})
+		} else if !q.IsBang && len(a.inFlightPrompts) > 0 && !a.bangRunning {
+			rowKids = append(rowKids, ui.Row{
+				Common: ui.Common{
+					Key:   "send_now",
+					Role:  "omp.queue.edit",
+					Title: "Steer the active turn immediately with this message (Alt+M)",
+					OnClick: func(*tern.Action) {
+						go a.SteerQueuedByID(qid)
+					},
+				},
+				Gap:      ui.GapXS,
+				Align:    ui.AlignCenter,
+				Children: ui.Nodes(ui.Text{Common: ui.Common{Key: "lbl"}, Text: "Send now"}),
 			})
 		}
 		rowKids = append(rowKids,
@@ -333,8 +504,21 @@ func (a *App) buildComposerNodeLocked() tern.Element {
 	}
 
 	placeholder := "Ask Antigravity anything…"
-	if a.running {
-		placeholder = "Queue a follow-up…"
+	if a.subagents.ViewingRef != "" {
+		placeholder = "Ask Antigravity (returns to main chat)…"
+		if a.running {
+			if a.queuedMessagesMode == "send-immediately" {
+				placeholder = "Steer main chat… (Alt+M to queue)"
+			} else {
+				placeholder = "Queue a follow-up (main chat · Alt+M to steer)…"
+			}
+		}
+	} else if a.running {
+		if a.queuedMessagesMode == "send-immediately" {
+			placeholder = "Steer active turn… (Alt+M to queue)"
+		} else {
+			placeholder = "Queue a follow-up… (Alt+M to steer)"
+		}
 	}
 
 	editor := ui.Editor{
@@ -402,20 +586,31 @@ func (a *App) buildComposerNodeLocked() tern.Element {
 	}
 
 	var kids []tern.Element
-	if a.usedTokens > 0 && a.contextWindow > 0 && !a.completion.Open() {
-		frac := min(1.0, float64(a.usedTokens)/float64(a.contextWindow))
-		warn, bad := 0.75, 0.90
+	ctxUsed, ctxWin, ctxSubagent := a.effectiveContextUsageLocked()
+	if ctxUsed > 0 && ctxWin > 0 && !a.completion.Open() {
+		frac := min(1.0, float64(ctxUsed)/float64(ctxWin))
+		warn, bad := 0.50, 0.90
+		tip := fmt.Sprintf("%s / %s tokens (%.1f%%) · click for /context", formatWithCommas(ctxUsed), formatWithCommas(ctxWin), frac*100)
+		if ctxSubagent != "" {
+			tip = fmt.Sprintf("%s context: %s / %s tokens (%.1f%%)", ctxSubagent, formatWithCommas(ctxUsed), formatWithCommas(ctxWin), frac*100)
+		}
 		kids = append(kids, ui.Meter{
 			Common: ui.Common{
-				Key:   "context",
-				Role:  "omp.composer.context",
-				Title: fmt.Sprintf("%s / %s tokens (%.1f%%) · /compact to free context", formatWithCommas(a.usedTokens), formatWithCommas(a.contextWindow), frac*100),
+				Key:     "context",
+				Role:    "omp.composer.context",
+				Title:   tip,
+				OnClick: func(*tern.Action) { go a.ShowContextCard() },
 			},
+			Style:      ui.MeterBar,
 			Value:      &frac,
 			Thresholds: &ui.Thresholds{Warn: &warn, Bad: &bad},
 			Label:      ui.T(fmt.Sprintf("%.0f%%", frac*100)),
-			Total:      ui.T(compactContextLimit(a.contextWindow)),
+			Total:      ui.T(compactContextLimit(ctxWin)),
 		})
+	}
+
+	if focusHeader := a.buildComposerFocusHeaderLocked(); focusHeader != nil {
+		kids = append(kids, focusHeader)
 	}
 
 	if chipsRow := a.buildComposerImageChipsLocked(); chipsRow != nil {
@@ -448,18 +643,44 @@ func (a *App) buildComposerNodeLocked() tern.Element {
 }
 
 func (a *App) buildComposerBarLocked() tern.Element {
+	var leadIcon tern.Element
+	switch {
+	case a.effortLabel != "":
+		leadIcon = ui.Effort{
+			Common: ui.Common{
+				Key:     "effort",
+				Role:    "omp.composer.model.effort",
+				Title:   "Thinking effort: " + a.effortLabel + " · click to cycle",
+				OnClick: func(*tern.Action) { go a.CycleEffort() },
+			},
+			Level: mapEffortLevel(a.effortLabel),
+		}
+	case isOrchestratorModel(a.modelValue, a.modelLabel):
+		leadIcon = ui.Icon{Common: ui.Common{Key: "icon", Tone: ui.ToneAccent}, Name: ui.IconLayers}
+	default:
+		leadIcon = ui.Icon{Common: ui.Common{Key: "icon"}, Name: "model"}
+	}
+
+	modelTitle := firstNonEmptyStr(a.welcomeModel, a.modelLabel)
+	if a.effortLabel != "" {
+		modelTitle += " · thinking: " + a.effortLabel
+	} else if isOrchestratorModel(a.modelValue, a.modelLabel) {
+		modelTitle += " · multi-agent auto-effort"
+	}
+	modelTitle += " (Ctrl+P)"
+
 	modelChip := ui.Row{
 		Common: ui.Common{
 			Key:     "model",
 			Role:    "omp.composer.model",
-			Title:   firstNonEmptyStr(a.welcomeModel, a.modelLabel) + " · /model",
+			Title:   modelTitle,
 			Props:   map[string]any{"composerPart": "model"},
-			OnClick: func(*tern.Action) { go a.OpenConfigPicker("model", "Select Model", ui.IconSparkle, "Search models…") },
+			OnClick: func(*tern.Action) { go a.OpenConfigPicker("model", "Select Model", ui.IconCpu, "Search models…") },
 		},
 		Gap:   ui.GapXS,
 		Align: ui.AlignCenter,
 		Children: ui.Nodes(
-			ui.Icon{Common: ui.Common{Key: "icon"}, Name: "model"},
+			leadIcon,
 			ui.Text{
 				Common: ui.Common{Key: "name"},
 				Wrap:   ui.WrapNone,
@@ -469,27 +690,7 @@ func (a *App) buildComposerBarLocked() tern.Element {
 		),
 	}
 
-	bar := []tern.Element{modelChip}
-	if a.effortLabel != "" {
-		bar = append(bar, ui.Row{
-			Common: ui.Common{
-				Key:   "effort",
-				Role:  "omp.composer.effort",
-				Title: "Thinking effort · /effort",
-				OnClick: func(*tern.Action) {
-					go a.OpenConfigPicker("thought_level", "Thinking Level", ui.IconSparkle, "Search thinking levels…")
-				},
-			},
-			Gap:   ui.GapXS,
-			Align: ui.AlignCenter,
-			Children: ui.Nodes(
-				ui.Effort{Common: ui.Common{Key: "glyph"}, Level: mapEffortLevel(a.effortLabel)},
-				ui.Text{Common: ui.Common{Key: "level"}, Wrap: ui.WrapNone, Text: a.effortLabel},
-			),
-		})
-	}
-
-	bar = append(bar, a.buildComposerExtrasLocked())
+	bar := []tern.Element{modelChip, a.buildComposerExtrasLocked()}
 
 	if a.running {
 		bar = append(bar, ui.Text{
@@ -649,10 +850,47 @@ func (a *App) buildComposerExtrasLocked() tern.Element {
 		})
 	}
 
+	if qSeg := a.buildComposerQuotaSegLocked(); qSeg != nil {
+		segs = append(segs, qSeg)
+	}
+
 	return ui.Status{
 		Common:      ui.Common{Key: "extras", Role: "omp.composer.extras", Grow: 1},
 		Transparent: true,
 		Children:    segs,
+	}
+}
+
+func (a *App) buildComposerQuotaSegLocked() tern.Element {
+	g := matchUsageGroupForModel(a.latestUsage, a.modelValue, a.modelLabel)
+	if g == nil {
+		return nil
+	}
+	fiveH, weekly := extractQuotaWindowBuckets(g)
+	if fiveH == nil && weekly == nil {
+		return nil
+	}
+	var parts []string
+	if fiveH != nil {
+		parts = append(parts, fmt.Sprintf("5h %d%%", quotaPctInt(fiveH.RemainingFraction)))
+	}
+	if weekly != nil {
+		parts = append(parts, fmt.Sprintf("wk %d%%", quotaPctInt(weekly.RemainingFraction)))
+	}
+	return ui.Seg{
+		Common: ui.Common{
+			Key:   "quota",
+			Role:  "omp.composer.fact",
+			Tone:  quotaCompactTone(fiveH, weekly),
+			Title: a.buildQuotaTooltipLocked(time.Now()),
+			OnClick: func(*tern.Action) {
+				go a.ShowAccountUsage("")
+			},
+		},
+		Icon:     ui.IconGauge,
+		Text:     strings.Join(parts, " · "),
+		Side:     "right",
+		Priority: 5,
 	}
 }
 
@@ -669,6 +907,12 @@ func (a *App) buildLayerRegionLocked() tern.Element {
 
 	if a.swarm.BoardOpen {
 		layer = append(layer, a.buildSwarmWorkspaceOverlayLocked())
+	}
+
+	if a.subagents.TapeOpen {
+		if tape := a.buildSubagentTapeOverlayLocked(); tape != nil {
+			layer = append(layer, tape)
+		}
 	}
 
 	for _, t := range a.toasts {
@@ -794,6 +1038,9 @@ func (a *App) buildAuthRecoveryNodeLocked() tern.Element {
 
 func compactModelDisplayName(label string) string {
 	s := strings.TrimSpace(label)
+	if isOrchestratorModel("", s) {
+		return formatOrchestratorLabel(s)
+	}
 	for _, pfx := range []string{"Claude ", "OpenAI "} {
 		if strings.HasPrefix(s, pfx) && len(s) > len(pfx) {
 			return strings.TrimSpace(s[len(pfx):])

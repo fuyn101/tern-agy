@@ -55,6 +55,11 @@ func (a *App) liveAgeMsLocked(timerKey string, startedAt time.Time) *float64 {
 }
 
 func (a *App) buildMainRegionLocked() tern.Nodes {
+	if a.subagents.ViewingRef != "" {
+		if rec := a.subagents.RecordByRef(a.subagents.ViewingRef); rec != nil {
+			return a.buildSubagentMainRegionLocked(rec)
+		}
+	}
 	var nodes tern.Nodes
 	lastIdx := len(a.turns) - 1
 	for idx, turn := range a.turns {
@@ -216,7 +221,7 @@ func (a *App) isExplorationStepLocked(it *TurnItem) bool {
 		return false
 	}
 	t := it.Tool
-	if t.IsQuestion || t.IsSubagent || len(t.Diffs) > 0 || len(t.Images) > 0 {
+	if t.IsQuestion || t.IsPlan || t.IsSubagent || len(t.Diffs) > 0 || len(t.Images) > 0 {
 		return false
 	}
 	if _, isFrontPerm := a.effectiveToolRunStateLocked(t); isFrontPerm {
@@ -781,6 +786,12 @@ func (a *App) buildUserPromptNodeLocked(u *TurnItem) tern.Element {
 	rawPrompt := u.Text
 	rawImages := slices.Clone(u.Images)
 	var toolKids []tern.Element
+	if u.Steered {
+		toolKids = append(toolKids, ui.Badge{
+			Common: ui.Common{Key: "steered", Tone: ui.ToneAccent, Title: "Sent mid-turn to steer the active run"},
+			Text:   "steered",
+		})
+	}
 	if strings.TrimSpace(rawPrompt) != "" {
 		toolKids = append(toolKids, ui.Icon{
 			Common: ui.Common{
@@ -870,6 +881,9 @@ func (a *App) buildTurnItemNodeLocked(it *TurnItem) tern.Element {
 		}
 		if _, isFrontPerm := a.effectiveToolRunStateLocked(it.Tool); isFrontPerm {
 			return a.buildToolCardLocked(it.ID, it.Tool)
+		}
+		if it.Tool.IsPlan {
+			return nil
 		}
 		if it.Tool.IsQuestion {
 			return a.buildQuestionToolSummaryLocked(it.ID, it.Tool)
@@ -1154,14 +1168,17 @@ func (a *App) buildToolCardLocked(key string, t *ToolEntry) tern.Element {
 		}
 		resolveFromCard := func(allow, always bool) {
 			var focusBack bool
+			var steers []promptLaunch
 			a.mu.Lock()
 			a.resolvePermissionLocked(allow, always, false)
 			focusBack = len(a.permQueue) == 0
+			steers = a.dispatchPendingSteersLocked()
 			a.mu.Unlock()
 			a.requestRedraw()
 			if focusBack {
 				a.focusComposer()
 			}
+			a.launchPrompts(steers)
 		}
 		toolActions["allow"] = func(*tern.Action) { resolveFromCard(true, false) }
 		toolActions["always"] = func(*tern.Action) { resolveFromCard(true, true) }
@@ -1214,13 +1231,68 @@ func (a *App) buildToolCardLocked(key string, t *ToolEntry) tern.Element {
 	return node
 }
 
+func (a *App) subagentRoleOccurrenceLocked(target *ToolEntry) int {
+	if target == nil {
+		return 0
+	}
+	role := strings.TrimSpace(target.SubagentRole)
+	count := 0
+	for _, turn := range a.turns {
+		for _, it := range turn.Items {
+			if it.Tool == nil {
+				continue
+			}
+			if it.Tool == target {
+				return count
+			}
+			if it.Tool.IsSubagent && !strings.EqualFold(it.Tool.Name, "swarm") && strings.EqualFold(strings.TrimSpace(it.Tool.SubagentRole), role) {
+				count++
+			}
+		}
+	}
+	return count
+}
+
 func (a *App) buildSubagentNodeLocked(key string, t *ToolEntry) tern.Element {
+	isSwarm := strings.EqualFold(t.Name, "swarm")
+	var tracked *SubagentRecord
+	if !isSwarm {
+		tracked = a.subagents.RecordForToolEntry(t, a.subagentRoleOccurrenceLocked(t))
+	}
+
 	state := mapAgentState(t.Status)
 	if state == ui.AgentPending && !t.StartedAt.IsZero() {
 		state = ui.AgentRunning
 	}
 	stats := &ui.AgentStats{}
-	if state == ui.AgentRunning {
+	var activeTool *ui.AgentTool
+	modelBadge := compactSubagentModelBadge(t.SubagentModel)
+	if tracked != nil {
+		state = subagentAgentState(tracked.Status)
+		stats.Tools = tracked.ToolCount
+		if tracked.TotalTokens > 0 {
+			toks := float64(tracked.TotalTokens)
+			stats.Tokens = &toks
+		}
+		if ms, running := tracked.durationMs(time.Now()); !tracked.StartedAt.IsZero() {
+			if running {
+				stats.Age = a.liveAgeMsLocked("agent:"+key, tracked.StartedAt)
+			} else if ms > 0 {
+				took := ms
+				stats.Took = &took
+			}
+		}
+		if tracked.isActive() && len(tracked.RecentEvents) > 0 {
+			last := tracked.RecentEvents[len(tracked.RecentEvents)-1]
+			activeTool = &ui.AgentTool{
+				Name:   last.Tool,
+				Intent: last.Target,
+			}
+		}
+		if m := compactSubagentModelBadge(firstNonEmptyStr(tracked.Model, t.SubagentModel)); m != "" {
+			modelBadge = m
+		}
+	} else if state == ui.AgentRunning {
 		stats.Age = a.liveAgeMsLocked("agent:"+key, t.StartedAt)
 	} else if !t.StartedAt.IsZero() && !t.EndedAt.IsZero() && t.EndedAt.After(t.StartedAt) {
 		took := float64(t.EndedAt.Sub(t.StartedAt).Milliseconds())
@@ -1228,23 +1300,21 @@ func (a *App) buildSubagentNodeLocked(key string, t *ToolEntry) tern.Element {
 	}
 
 	roleName := firstNonEmptyStr(t.SubagentRole, t.Title, "Subagent")
+	if tracked != nil && tracked.DisplayName != "" {
+		roleName = tracked.DisplayName
+	}
 	var badges []ui.Chip
 	for _, b := range classifyOrchestrationBadges(roleName, t.SubagentType, t.SubagentWorkspace) {
 		badges = append(badges, ui.Chip{Text: b})
 	}
 
 	var kids []tern.Element
-	if out := strings.TrimSpace(t.Output); out != "" {
-		kids = append(kids, ui.Md{Common: ui.Common{Key: "out"}, Text: out})
-	}
-	collapsed := !a.expandAll
-	if ov, ok := a.foldOverrides[key]; ok {
-		collapsed = !ov
-	}
-
 	var onClick func(*tern.Action)
 	var titleTip string
-	if strings.EqualFold(t.Name, "swarm") {
+	if isSwarm {
+		if out := strings.TrimSpace(t.Output); out != "" {
+			kids = append(kids, ui.Md{Common: ui.Common{Key: "out"}, Text: out})
+		}
 		titleTip = "Open Swarm Workspace (Alt+S)"
 		onClick = func(*tern.Action) {
 			a.mu.Lock()
@@ -1252,6 +1322,51 @@ func (a *App) buildSubagentNodeLocked(key string, t *ToolEntry) tern.Element {
 			a.mu.Unlock()
 			a.requestRedraw()
 		}
+	} else if tracked != nil {
+		ref := tracked.Ref
+		titleTip = "Click to inspect " + tracked.DisplayName + " live transcript"
+		openTranscript := func(*tern.Action) {
+			a.mu.Lock()
+			a.openSubagentViewLocked(ref)
+			a.mu.Unlock()
+			a.requestRedraw()
+		}
+		onClick = openTranscript
+		if preview := strings.TrimSpace(firstNonEmptyStr(tracked.ParentMessage, tracked.FinalReply)); preview != "" {
+			kids = append(kids, ui.Md{Common: ui.Common{Key: "out"}, Text: preview, Cwd: a.cwd})
+		} else if tracked.DoingLine != "" {
+			kids = append(kids, ui.Text{
+				Common: ui.Common{Key: "doing"},
+				Spans:  []ui.Span{{T: tracked.DoingLine, S: "muted"}},
+				Wrap:   ui.WrapWord,
+			})
+		}
+		kids = append(kids, ui.Row{
+			Common: ui.Common{Key: "actions"},
+			Gap:    ui.GapXS,
+			Align:  ui.AlignCenter,
+			Children: ui.Nodes(
+				ui.Button{
+					Common:  ui.Common{Key: "open", OnClick: openTranscript},
+					Text:    "Open transcript",
+					Icon:    ui.IconEye,
+					Variant: ui.ButtonDefault,
+					Size:    ui.SizeSM,
+				},
+			),
+		})
+	} else if out := strings.TrimSpace(t.Output); out != "" && !strings.Contains(out, "Created the following subagent:") {
+		kids = append(kids, ui.Md{Common: ui.Common{Key: "out"}, Text: out})
+	}
+
+	collapsed := !a.expandAll
+	if ov, ok := a.foldOverrides[key]; ok {
+		collapsed = !ov
+	}
+
+	taskSummary := firstNonEmptyStr(t.SubagentTask, t.Target)
+	if tracked != nil && tracked.isActive() && tracked.DoingLine != "" {
+		taskSummary = tracked.DoingLine
 	}
 
 	return ui.Agent{
@@ -1270,10 +1385,11 @@ func (a *App) buildSubagentNodeLocked(key string, t *ToolEntry) tern.Element {
 		Name:        roleName,
 		Agent:       firstNonEmptyStr(t.SubagentType, t.Name),
 		Badges:      badges,
-		Model:       compactSubagentModelBadge(t.SubagentModel),
-		Task:        ui.T(firstNonEmptyStr(t.SubagentTask, t.Target)),
+		Model:       modelBadge,
+		Task:        ui.T(taskSummary),
 		Status:      state,
 		Stats:       stats,
+		Tool:        activeTool,
 		Collapsible: len(kids) > 0,
 		Collapsed:   &collapsed,
 		Children:    kids,

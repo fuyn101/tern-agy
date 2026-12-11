@@ -61,6 +61,7 @@ func (a *App) RunBangShellCommand(rawCmd string) {
 		}},
 	}
 	a.turns = append(a.turns, turn)
+	a.bangRunning = true
 	a.running = true
 	a.turnStart = now
 	a.localCmdCancel = cmdCancel
@@ -232,17 +233,22 @@ func (a *App) RunBangShellCommand(rawCmd string) {
 			Aborted:  aborted,
 		}
 		a.localCmdCancel = nil
-		a.running = false
+		a.bangRunning = false
+		a.running = len(a.inFlightPrompts) > 0
 		if status == "failed" {
 			a.lastAct = Activity{State: "idle"}
 		} else {
 			a.lastAct = Activity{State: "done"}
 		}
 
-		var nextTurn *ConversationTurn
+		var nextLaunch promptLaunch
 		var nextItem *queuedPrompt
-		if !aborted {
+		if !aborted && len(a.inFlightPrompts) == 0 {
+			var nextTurn *ConversationTurn
 			nextTurn, nextItem = a.dequeueNextEntryLocked()
+			if nextTurn != nil && nextItem != nil && !nextItem.IsBang {
+				nextLaunch = a.registerPromptLocked(nextTurn, nextItem.Text, nextItem.Images, false)
+			}
 		}
 		a.mu.Unlock()
 		a.requestRedraw()
@@ -250,8 +256,8 @@ func (a *App) RunBangShellCommand(rawCmd string) {
 
 		if nextItem != nil && nextItem.IsBang {
 			go a.RunBangShellCommand(nextItem.Text)
-		} else if nextTurn != nil && nextItem != nil {
-			go a.executeTurn(nextTurn, nextItem.Text, nextItem.Images)
+		} else if nextLaunch.ReqID != 0 {
+			a.launchPrompt(nextLaunch)
 		}
 	}()
 }

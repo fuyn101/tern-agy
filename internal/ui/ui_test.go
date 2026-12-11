@@ -933,20 +933,22 @@ func TestRunTSPImmediateWarmupZeroStylesheetAndLivePreferenceSync(t *testing.T) 
 	app.SetOptionByUser("thought_level", "xhigh")
 	waitUntil(t, 2*time.Second, "xhigh effort applied", func() bool {
 		wv := inspectView(t, app.SnapshotView())
-		return findWireNodeByID(wv.Dock, "dock.wrap.composer.bar.effort") != nil &&
-			strings.Contains(tern.Plain(app.SnapshotView(), 120), "xhigh")
+		eff := findWireNodeByID(wv.Dock, "dock.wrap.composer.bar.model.effort")
+		return eff != nil && eff.P["level"] == "xhigh"
 	})
 
 	app.SetOptionByUser("model", "claude-opus-4-6")
 	waitUntil(t, 2*time.Second, "clamped high effort on 3-tier model", func() bool {
+		wv := inspectView(t, app.SnapshotView())
+		eff := findWireNodeByID(wv.Dock, "dock.wrap.composer.bar.model.effort")
 		plain := tern.Plain(app.SnapshotView(), 120)
-		return strings.Contains(plain, "Opus 4.6") && strings.Contains(plain, "high") && !strings.Contains(plain, "xhigh")
+		return strings.Contains(plain, "Opus 4.6") && eff != nil && eff.P["level"] == "high"
 	})
 
 	app.SetOptionByUser("model", "Orchestrator")
 	waitUntil(t, 2*time.Second, "effort chip hidden on non-thinking Orchestrator model", func() bool {
 		wv := inspectView(t, app.SnapshotView())
-		return findWireNodeByID(wv.Dock, "dock.wrap.composer.bar.effort") == nil
+		return findWireNodeByID(wv.Dock, "dock.wrap.composer.bar.model.effort") == nil
 	})
 
 	// Shift+Tab cycles real available modes ("plan" -> "default") and losslessly updates settings.json.

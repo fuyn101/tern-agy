@@ -211,6 +211,25 @@ func IsAuthRequiredError(err error) bool {
 		strings.Contains(lower, "login required")
 }
 
+// IsPromptBlockedByPendingRequestError reports whether `session/prompt` was
+// rejected with JSON-RPC -32603 because the running turn is awaiting a user
+// permission or elicitation response (per live `agy acp` steering behavior).
+func IsPromptBlockedByPendingRequestError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var rpcErr *RPCError
+	if errors.As(err, &rpcErr) && rpcErr.Code == -32603 {
+		msg := strings.ToLower(rpcErr.Message)
+		return strings.Contains(msg, "waiting for a permission") ||
+			strings.Contains(msg, "question answer") ||
+			strings.Contains(msg, "can't add this prompt to session")
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "-32603") &&
+		(strings.Contains(lower, "waiting for a permission") || strings.Contains(lower, "question answer"))
+}
+
 // SessionNewParams starts a fresh session in Cwd.
 // Guardrail 1: Never include _meta.antigravity.systemPrompt overrides here.
 type SessionNewParams struct {
@@ -425,11 +444,26 @@ type SlashCommand struct {
 	} `json:"input,omitempty"`
 }
 
-// PlanEntry is one item in a `plan` session update.
+// PlanEntry is one item in a `plan` session update or `update_steps` tool call.
 type PlanEntry struct {
 	Content  string `json:"content"`
+	Title    string `json:"title,omitempty"`
+	Text     string `json:"text,omitempty"`
+	Phase    string `json:"phase,omitempty"`
+	Note     string `json:"note,omitempty"`
 	Status   string `json:"status"`
 	Priority string `json:"priority,omitempty"`
+}
+
+// DisplayText returns the human-readable label for a plan entry across `content`,
+// `title`, and `text` wire variants.
+func (p PlanEntry) DisplayText() string {
+	for _, s := range []string{p.Content, p.Title, p.Text} {
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }
 
 // ToolLocation points to a file and optional 1-based line touched by a tool.

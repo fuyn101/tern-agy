@@ -1,10 +1,12 @@
 package ui
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -70,18 +72,22 @@ type ToolEntry struct {
 	EndedAt          time.Time
 	Approved         ui.Approval
 
+	// Structured plan call (`update_steps`) reflected natively in `omp.hud.todo`.
+	IsPlan bool
+
 	// Structured question summary captured for `ask_question` tool steps.
 	IsQuestion      bool
 	QuestionPrompts []string
 	QuestionSummary []QuestionAnswer
 
 	// Subagent / Swarm / Workflow metadata extracted from live ACP tool calls.
-	IsSubagent        bool
-	SubagentRole      string
-	SubagentType      string
-	SubagentTask      string
-	SubagentModel     string
-	SubagentWorkspace string
+	IsSubagent             bool
+	SubagentConversationID string
+	SubagentRole           string
+	SubagentType           string
+	SubagentTask           string
+	SubagentModel          string
+	SubagentWorkspace      string
 }
 
 // TurnItem is one chronological block in the transcript.
@@ -90,6 +96,7 @@ type TurnItem struct {
 	Kind      ItemKind
 	Text      string
 	Streaming bool
+	Steered   bool
 	StartedAt time.Time
 	EndedAt   time.Time
 	Files     []string
@@ -145,10 +152,29 @@ func (e *ToolEntry) cleanOutputText() string {
 }
 
 type queuedPrompt struct {
-	ID     string
-	Text   string
-	Images []ImageAttachment
-	IsBang bool
+	ID                string
+	Text              string
+	Images            []ImageAttachment
+	IsBang            bool
+	SendWhenUnblocked bool
+}
+
+type inFlightPrompt struct {
+	ReqID        uint64
+	SessionEpoch uint64
+	Turn         *ConversationTurn
+	Text         string
+	Images       []ImageAttachment
+	Steered      bool
+}
+
+type promptLaunch struct {
+	ReqID        uint64
+	SessionEpoch uint64
+	Turn         *ConversationTurn
+	Text         string
+	Images       []ImageAttachment
+	Steered      bool
 }
 
 type incomingImagePayload struct {
@@ -161,9 +187,206 @@ func isBangCommandText(text string) bool {
 }
 
 func (a *App) markBangStartingLocked() {
+	a.bangRunning = true
 	a.running = true
 	a.turnStart = time.Now()
 	a.lastAct = Activity{State: "working"}
+}
+
+func (a *App) isWaitingForApprovalLocked() bool {
+	return len(a.permQueue) > 0 || len(a.elicQueue) > 0
+}
+
+func (a *App) registerPromptLocked(turn *ConversationTurn, text string, images []ImageAttachment, steered bool) promptLaunch {
+	if a.inFlightPrompts == nil {
+		a.inFlightPrompts = make(map[uint64]*inFlightPrompt)
+	}
+	a.promptSeq++
+	reqID := a.promptSeq
+	epoch := a.sessionEpoch
+	clonedImgs := slices.Clone(images)
+	a.inFlightPrompts[reqID] = &inFlightPrompt{
+		ReqID:        reqID,
+		SessionEpoch: epoch,
+		Turn:         turn,
+		Text:         text,
+		Images:       clonedImgs,
+		Steered:      steered,
+	}
+	return promptLaunch{
+		ReqID:        reqID,
+		SessionEpoch: epoch,
+		Turn:         turn,
+		Text:         text,
+		Images:       clonedImgs,
+		Steered:      steered,
+	}
+}
+
+func (a *App) launchPrompt(launch promptLaunch) {
+	if launch.Turn == nil || launch.ReqID == 0 {
+		return
+	}
+	go a.executePrompt(launch)
+}
+
+func (a *App) launchPrompts(launches []promptLaunch) {
+	for _, l := range launches {
+		a.launchPrompt(l)
+	}
+}
+
+func (a *App) insertSteerQueueItemLocked(item queuedPrompt) {
+	pos := 0
+	for pos < len(a.queue) && a.queue[pos].SendWhenUnblocked {
+		pos++
+	}
+	a.queue = slices.Insert(a.queue, pos, item)
+}
+
+func (a *App) clearPendingSteerFlagsLocked() {
+	for i := range a.queue {
+		a.queue[i].SendWhenUnblocked = false
+	}
+}
+
+// dispatchPendingSteersLocked promotes queued items marked `SendWhenUnblocked`
+// into live mid-turn steer launches once all permissions and elicitations clear.
+func (a *App) dispatchPendingSteersLocked() []promptLaunch {
+	if a.isWaitingForApprovalLocked() || a.bangRunning {
+		return nil
+	}
+	var launches []promptLaunch
+	for len(a.queue) > 0 && a.queue[0].SendWhenUnblocked {
+		item := a.queue[0]
+		a.queue = a.queue[1:]
+		if item.IsBang || (strings.TrimSpace(item.Text) == "" && len(item.Images) == 0) {
+			continue
+		}
+		steered := len(a.inFlightPrompts) > 0
+		turn := a.beginUserTurnWithSteerLocked(item.Text, item.Images, steered)
+		launches = append(launches, a.registerPromptLocked(turn, item.Text, item.Images, steered))
+	}
+	if len(launches) > 0 {
+		a.bumpViewCacheLocked()
+	}
+	return launches
+}
+
+// SteerQueuedByID removes the queued non-bang message with id and immediately
+// sends it as a mid-turn ACP steer (or marks it to send as soon as pending
+// permissions/elicitations are answered).
+func (a *App) SteerQueuedByID(id string) bool {
+	var launch promptLaunch
+	var runBangText string
+	a.mu.Lock()
+	idx := slices.IndexFunc(a.queue, func(item queuedPrompt) bool { return item.ID == id })
+	if idx < 0 {
+		a.mu.Unlock()
+		return false
+	}
+	item := a.queue[idx]
+	if item.IsBang || (len(item.Images) == 0 && isBangCommandText(item.Text)) {
+		if a.running {
+			a.mu.Unlock()
+			return false
+		}
+		a.queue = slices.Delete(a.queue, idx, idx+1)
+		a.markBangStartingLocked()
+		runBangText = item.Text
+		a.mu.Unlock()
+		a.requestRedraw()
+		go a.RunBangShellCommand(runBangText)
+		return true
+	}
+	if a.bangRunning && len(a.inFlightPrompts) == 0 {
+		a.enqueueToastLocked(ui.ToneInfo, "Local shell command running — message will send once it finishes")
+		a.mu.Unlock()
+		a.requestRedraw()
+		return false
+	}
+	a.queue = slices.Delete(a.queue, idx, idx+1)
+	if a.isWaitingForApprovalLocked() {
+		item.SendWhenUnblocked = true
+		a.insertSteerQueueItemLocked(item)
+		a.enqueueToastLocked(ui.ToneInfo, "Will steer as soon as the pending approval is answered")
+		a.mu.Unlock()
+		a.requestRedraw()
+		return true
+	}
+	steered := len(a.inFlightPrompts) > 0
+	turn := a.beginUserTurnWithSteerLocked(item.Text, item.Images, steered)
+	launch = a.registerPromptLocked(turn, item.Text, item.Images, steered)
+	a.bumpViewCacheLocked()
+	a.mu.Unlock()
+	a.requestRedraw()
+	a.launchPrompt(launch)
+	return true
+}
+
+// SteerFirstQueued steers the earliest queued non-bang prompt immediately.
+func (a *App) SteerFirstQueued() bool {
+	a.mu.Lock()
+	var targetID string
+	for _, item := range a.queue {
+		if !item.IsBang && !item.SendWhenUnblocked {
+			targetID = item.ID
+			break
+		}
+	}
+	a.mu.Unlock()
+	if targetID == "" {
+		return false
+	}
+	return a.SteerQueuedByID(targetID)
+}
+
+// RecallLastQueuedLocked pops the most recently queued prompt back into the
+// composer draft for editing. Caller must hold `a.mu`.
+func (a *App) RecallLastQueuedLocked() bool {
+	if len(a.queue) == 0 {
+		return false
+	}
+	last := a.queue[len(a.queue)-1]
+	a.queue = a.queue[:len(a.queue)-1]
+	if last.Text != "" {
+		a.composer.Set(last.Text)
+	}
+	if len(last.Images) > 0 {
+		a.pendingImages = append(a.pendingImages, last.Images...)
+	}
+	a.completion.Close()
+	a.showShortcuts = false
+	return true
+}
+
+// SetQueuedMessagesMode switches between "queue" and "send-immediately" and
+// persists the preference losslessly to `~/.gemini/antigravity-cli/settings.json`.
+func (a *App) SetQueuedMessagesMode(raw string) {
+	norm := acp.NormalizeQueuedMessages(raw)
+	a.mu.Lock()
+	if norm == "" {
+		if a.queuedMessagesMode == "send-immediately" {
+			norm = "queue"
+		} else {
+			norm = "send-immediately"
+		}
+	}
+	a.queuedMessagesMode = norm
+	persist := a.canPersistSettingsLocked()
+	homeDir := a.opts.HomeDir
+	if norm == "send-immediately" {
+		a.enqueueToastLocked(ui.ToneInfo, "Mid-turn Enter now steers immediately (Alt+M queues)")
+	} else {
+		a.enqueueToastLocked(ui.ToneInfo, "Mid-turn Enter now queues follow-ups (Alt+M steers)")
+	}
+	a.mu.Unlock()
+	a.requestRedraw()
+	if persist {
+		if err := acp.SaveUserPreferences(homeDir, acp.UserPreferences{QueuedMessages: norm}); err != nil {
+			a.logger.Warn("persist queuedMessages preference failed", "err", err)
+		}
+	}
 }
 
 type pendingPermission struct {
@@ -203,6 +426,18 @@ func shouldPersistSubmittedPrompt(text string) bool {
 }
 
 func (a *App) SubmitPrompt(raw string) {
+	a.submitPromptWithMode(raw, false)
+}
+
+// SubmitPromptAlternate submits raw while inverting the configured
+// `queuedMessages` behavior for this submission (`Alt+M` equivalent in CLI):
+// under `queue` mode it steers the running ACP turn immediately; under
+// `send-immediately` mode it buffers the message into the local queue.
+func (a *App) SubmitPromptAlternate(raw string) {
+	a.submitPromptWithMode(raw, true)
+}
+
+func (a *App) submitPromptWithMode(raw string, alternate bool) {
 	text := strings.TrimSpace(raw)
 	shouldPersistHistory := false
 	defer func() {
@@ -247,6 +482,30 @@ func (a *App) SubmitPrompt(raw string) {
 	attachedImgs := slices.Clone(a.pendingImages)
 	a.pendingImages = nil
 	if a.running {
+		canSteerACP := len(a.inFlightPrompts) > 0 && !a.bangRunning
+		wantSteer := (a.queuedMessagesMode == "send-immediately") != alternate
+		if canSteerACP && wantSteer {
+			if a.isWaitingForApprovalLocked() {
+				a.seqCounter++
+				a.insertSteerQueueItemLocked(queuedPrompt{
+					ID:                fmt.Sprintf("q%d", a.seqCounter),
+					Text:              text,
+					Images:            attachedImgs,
+					SendWhenUnblocked: true,
+				})
+				a.enqueueToastLocked(ui.ToneInfo, "Will steer as soon as the pending approval is answered")
+				a.mu.Unlock()
+				a.requestRedraw()
+				return
+			}
+			turn := a.beginUserTurnWithSteerLocked(text, attachedImgs, true)
+			launch := a.registerPromptLocked(turn, text, attachedImgs, true)
+			a.bumpViewCacheLocked()
+			a.mu.Unlock()
+			a.requestRedraw()
+			a.launchPrompt(launch)
+			return
+		}
 		a.seqCounter++
 		a.queue = append(a.queue, queuedPrompt{
 			ID:     fmt.Sprintf("q%d", a.seqCounter),
@@ -257,14 +516,19 @@ func (a *App) SubmitPrompt(raw string) {
 		a.requestRedraw()
 		return
 	}
-	turn := a.beginUserTurnLocked(text, attachedImgs)
+	turn := a.beginUserTurnWithSteerLocked(text, attachedImgs, false)
+	launch := a.registerPromptLocked(turn, text, attachedImgs, false)
 	a.mu.Unlock()
 	a.requestRedraw()
 
-	go a.executeTurn(turn, text, attachedImgs)
+	a.launchPrompt(launch)
 }
 
 func (a *App) beginUserTurnLocked(text string, extraImages []ImageAttachment) *ConversationTurn {
+	return a.beginUserTurnWithSteerLocked(text, extraImages, false)
+}
+
+func (a *App) beginUserTurnWithSteerLocked(text string, extraImages []ImageAttachment, steered bool) *ConversationTurn {
 	a.seqCounter++
 	id := fmt.Sprintf("t%d", a.seqCounter)
 	mentions := ResolveAtMentionsInRoots(a.cwd, a.opts.AddDirs, text)
@@ -320,12 +584,15 @@ func (a *App) beginUserTurnLocked(text string, extraImages []ImageAttachment) *C
 			ID:        id + "_u",
 			Kind:      ItemUser,
 			Text:      text,
+			Steered:   steered,
 			Files:     relFiles,
 			Images:    userImgs,
 			StartedAt: time.Now(),
 		},
 	}
 	a.turns = append(a.turns, turn)
+	a.subagents.ViewingRef = ""
+	a.subagents.PeekRef = ""
 	a.running = true
 	a.turnStart = time.Now()
 	a.lastAct = Activity{State: "working"}
@@ -337,30 +604,42 @@ func (a *App) beginUserTurnLocked(text string, extraImages []ImageAttachment) *C
 	return turn
 }
 
-func (a *App) executeTurn(turn *ConversationTurn, text string, extraImages []ImageAttachment) {
+func (a *App) executePrompt(launch promptLaunch) {
 	startTime := time.Now()
 	cl, sid, err := a.ensureSession(a.ctx)
 	if err != nil {
-		a.finishTurnLocked(turn, nil, err, time.Since(startTime))
+		a.finishPromptLocked(launch, nil, err, time.Since(startTime))
 		return
 	}
 
 	a.mu.Lock()
+	if launch.ReqID != 0 {
+		if entry, ok := a.inFlightPrompts[launch.ReqID]; !ok {
+			a.mu.Unlock()
+			return
+		} else {
+			entry.SessionEpoch = a.sessionEpoch
+			launch.SessionEpoch = a.sessionEpoch
+		}
+	}
 	cwd := a.cwd
 	addDirs := slices.Clone(a.opts.AddDirs)
 	a.mu.Unlock()
 
-	blocks, skippedLarge, preparedImgs := buildPromptBlocksWithRoots(cwd, addDirs, text, extraImages)
+	blocks, skippedLarge, preparedImgs := buildPromptBlocksWithRoots(cwd, addDirs, launch.Text, launch.Images)
 	if len(preparedImgs) > 0 {
-		a.applyPreparedMentionImages(turn, preparedImgs)
+		a.applyPreparedMentionImages(launch.Turn, preparedImgs)
 	}
 	if len(skippedLarge) > 0 {
 		a.pushToast("info", formatSkippedLargeFilesToast(skippedLarge))
 	}
 	res, err := cl.Prompt(a.ctx, sid, blocks)
 	cl.FlushNotifications(a.ctx)
-	a.finishTurnLocked(turn, res, err, time.Since(startTime))
+	a.finishPromptLocked(launch, res, err, time.Since(startTime))
 	go a.probeGitBranchAsync()
+	if err == nil {
+		a.RefreshQuotaCacheAsync(false)
+	}
 }
 
 func (a *App) applyPreparedMentionImages(turn *ConversationTurn, prepared []preparedMentionImage) {
@@ -436,28 +715,84 @@ func formatSkippedLargeFilesToast(paths []string) string {
 	return fmt.Sprintf("Referenced %d large files by path (>128 KB, skipped inline embed): %s%s", len(paths), strings.Join(preview, ", "), suffix)
 }
 
-func (a *App) finishTurnLocked(turn *ConversationTurn, res *acp.PromptResult, err error, took time.Duration) {
+func (a *App) finishPromptLocked(launch promptLaunch, res *acp.PromptResult, err error, took time.Duration) {
 	a.mu.Lock()
-	now := time.Now()
-	for _, it := range turn.Items {
-		if it.Streaming {
-			it.Streaming = false
-			if it.EndedAt.IsZero() {
-				it.EndedAt = now
-			}
+	if launch.ReqID != 0 {
+		if _, ok := a.inFlightPrompts[launch.ReqID]; !ok {
+			a.mu.Unlock()
+			return
 		}
-		if it.Tool != nil && (it.Tool.Status == "in_progress" || it.Tool.Status == "running" || it.Tool.Status == "pending") {
-			if err != nil {
-				it.Tool.Status = "cancelled"
-			} else {
-				it.Tool.Status = "completed"
+		delete(a.inFlightPrompts, launch.ReqID)
+	}
+
+	// Recover losslessly if a mid-turn steer raced with an incoming permission or
+	// elicitation prompt and `agy acp` rejected it with JSON-RPC -32603.
+	if launch.Steered && acp.IsPromptBlockedByPendingRequestError(err) {
+		if launch.Turn != nil && len(launch.Turn.Items) == 0 {
+			a.turns = slices.DeleteFunc(a.turns, func(t *ConversationTurn) bool { return t == launch.Turn })
+		}
+		a.seqCounter++
+		a.insertSteerQueueItemLocked(queuedPrompt{
+			ID:                fmt.Sprintf("q%d", a.seqCounter),
+			Text:              launch.Text,
+			Images:            slices.Clone(launch.Images),
+			SendWhenUnblocked: a.isWaitingForApprovalLocked(),
+		})
+		a.enqueueToastLocked(ui.ToneWarning, "Pending approval blocked steer — kept in queue to send next")
+		a.running = len(a.inFlightPrompts) > 0 || a.bangRunning
+		a.bumpViewCacheLocked()
+		a.mu.Unlock()
+		a.requestRedraw()
+		return
+	}
+
+	// RPC hot-handoff: when a newer steer `session/prompt` took ownership of the
+	// active turn, the server replies `end_turn` to the superseded request while
+	// tools and streaming text keep flowing under the newer prompt. Wait until
+	// the last in-flight prompt returns before closing stream state or dequeuing.
+	if len(a.inFlightPrompts) > 0 {
+		if err != nil && !errors.Is(err, context.Canceled) {
+			a.enqueueToastLocked(ui.ToneError, firstLineOnly(err.Error()))
+		}
+		a.mu.Unlock()
+		a.requestRedraw()
+		return
+	}
+
+	now := time.Now()
+	closeTurnItems := func(t *ConversationTurn) {
+		if t == nil {
+			return
+		}
+		for _, it := range t.Items {
+			if it.Streaming {
+				it.Streaming = false
+				if it.EndedAt.IsZero() {
+					it.EndedAt = now
+				}
 			}
-			if !it.Tool.StartedAt.IsZero() && it.Tool.EndedAt.IsZero() {
-				it.Tool.EndedAt = now
+			if it.Tool != nil && (it.Tool.Status == "in_progress" || it.Tool.Status == "running" || it.Tool.Status == "pending") {
+				if err != nil {
+					it.Tool.Status = "cancelled"
+				} else {
+					it.Tool.Status = "completed"
+				}
+				if !it.Tool.StartedAt.IsZero() && it.Tool.EndedAt.IsZero() {
+					it.Tool.EndedAt = now
+				}
 			}
 		}
 	}
+	for _, t := range a.turns {
+		if t == launch.Turn || t.Footer == nil {
+			closeTurnItems(t)
+		}
+	}
 
+	turn := launch.Turn
+	if turn == nil && len(a.turns) > 0 {
+		turn = a.turns[len(a.turns)-1]
+	}
 	footer := &TurnFooter{Duration: took}
 	if res != nil {
 		footer.Usage = res.Usage
@@ -474,8 +809,16 @@ func (a *App) finishTurnLocked(turn *ConversationTurn, res *acp.PromptResult, er
 			footer.ErrorText = err.Error()
 		}
 	}
-	turn.Footer = footer
-	a.running = false
+	if turn != nil {
+		turn.Footer = footer
+	}
+	a.running = a.bangRunning
+	if footer.Aborted || footer.ErrorText != "" {
+		a.clearPendingSteerFlagsLocked()
+	}
+	if a.subagents.SyncFromDisk(a.sessionID, a.opts.HomeDir, a.opts.BrainRoots, &a.swarm, false) || a.applyParentTranscriptTelemetryLocked() {
+		a.bumpViewCacheLocked()
+	}
 
 	if footer.ErrorText != "" {
 		a.lastAct = Activity{State: "error", Msg: footer.ErrorText, Bell: true}
@@ -485,18 +828,22 @@ func (a *App) finishTurnLocked(turn *ConversationTurn, res *acp.PromptResult, er
 		a.lastAct = Activity{State: "done"}
 	}
 
-	var nextTurn *ConversationTurn
+	var nextLaunch promptLaunch
 	var nextItem *queuedPrompt
-	if !footer.Aborted && footer.ErrorText == "" {
+	if !footer.Aborted && footer.ErrorText == "" && !a.bangRunning {
+		var nextTurn *ConversationTurn
 		nextTurn, nextItem = a.dequeueNextEntryLocked()
+		if nextTurn != nil && nextItem != nil && !nextItem.IsBang {
+			nextLaunch = a.registerPromptLocked(nextTurn, nextItem.Text, nextItem.Images, false)
+		}
 	}
 	a.mu.Unlock()
 	a.requestRedraw()
 
 	if nextItem != nil && nextItem.IsBang {
 		go a.RunBangShellCommand(nextItem.Text)
-	} else if nextTurn != nil && nextItem != nil {
-		go a.executeTurn(nextTurn, nextItem.Text, nextItem.Images)
+	} else if nextLaunch.ReqID != 0 {
+		a.launchPrompt(nextLaunch)
 	}
 }
 
@@ -528,6 +875,7 @@ func (a *App) Interrupt() {
 	running := a.running
 	bangCancel := a.localCmdCancel
 	hadBlocked := len(a.permQueue) > 0 || len(a.elicQueue) > 0
+	a.clearPendingSteerFlagsLocked()
 	a.drainBlockedRequestsLocked(true)
 	if hadBlocked {
 		a.forceFocus = true
@@ -617,15 +965,28 @@ func (a *App) onSessionUpdate(upd acp.SessionUpdate) {
 		}
 
 	case acp.UpdateUsage:
-		if upd.UsedTokens > 0 {
-			a.usedTokens = upd.UsedTokens
-		}
 		if upd.ContextSize > 0 {
 			a.contextWindow = upd.ContextSize
 		}
+		if upd.UsedTokens > 0 {
+			// Guard against leaked child-subagent `usage_update` frames temporarily
+			// clobbering a much larger parent context window while a subagent runs.
+			pCtx := a.subagents.ParentContextTokens
+			if a.subagents.HasActive() && pCtx > 0 && a.usedTokens >= pCtx/2 && upd.UsedTokens < pCtx/2 {
+				return
+			}
+			a.usedTokens = upd.UsedTokens
+		}
 
 	case acp.UpdatePlan:
-		a.plan = slices.Clone(upd.Plan)
+		cloned := make([]acp.PlanEntry, 0, len(upd.Plan))
+		for _, p := range upd.Plan {
+			if txt := p.DisplayText(); txt != "" {
+				p.Content = txt
+				cloned = append(cloned, p)
+			}
+		}
+		a.plan = cloned
 
 	case acp.UpdateUserMessageChunk:
 		imgs := incomingImagesFromUpdate(upd)
@@ -938,10 +1299,43 @@ func (a *App) upsertToolCallLocked(tc acp.ToolCallPayload, now time.Time) {
 		}
 		a.attachIncomingImagesLocked(&e.Images, "timg", toolImgs, e.seenImageKeys)
 	}
+	if strings.EqualFold(e.Name, "update_steps") ||
+		strings.EqualFold(e.Name, "default_api:update_steps") ||
+		strings.EqualFold(strings.TrimSpace(e.Title), "Run update_steps") {
+		e.IsPlan = true
+		if entries := extractPlanEntriesFromToolCall(tc); len(entries) > 0 {
+			a.plan = entries
+			a.bumpViewCacheLocked()
+		} else if a.sessionID != "" {
+			a.subagents.SyncFromDisk(a.sessionID, a.opts.HomeDir, a.opts.BrainRoots, &a.swarm, false)
+			if len(a.subagents.ParentPlan) > 0 {
+				a.plan = slices.Clone(a.subagents.ParentPlan)
+				a.bumpViewCacheLocked()
+			}
+		}
+	}
 	if strings.EqualFold(e.Name, "swarm") {
 		a.swarm.ObserveToolCall(tc.Args)
 		if effSID := a.swarm.EffectiveSessionID(a.sessionID); effSID != "" {
 			a.swarm.SyncFromDiskWithWorkspace(effSID, a.opts.HomeDir, a.opts.BrainRoots, a.cwd)
+		}
+		if a.subagents.SyncFromDisk(a.sessionID, a.opts.HomeDir, a.opts.BrainRoots, &a.swarm, false) {
+			a.bumpViewCacheLocked()
+		}
+	}
+	if a.subagents.ObserveToolCall(e, tc, &a.swarm, now) {
+		if a.sessionID != "" {
+			a.subagents.SyncFromDisk(a.sessionID, a.opts.HomeDir, a.opts.BrainRoots, &a.swarm, false)
+		}
+		if e.SubagentConversationID == "" {
+			if rec := a.subagents.RecordForToolEntry(e, a.subagentRoleOccurrenceLocked(e)); rec != nil && rec.ConversationID != "" {
+				e.SubagentConversationID = rec.ConversationID
+			}
+		}
+		a.bumpViewCacheLocked()
+	} else if a.sessionID != "" && (strings.EqualFold(e.Name, "manage_subagents") || strings.EqualFold(e.Name, "send_message")) {
+		if a.subagents.SyncFromDisk(a.sessionID, a.opts.HomeDir, a.opts.BrainRoots, &a.swarm, false) {
+			a.bumpViewCacheLocked()
 		}
 	}
 	if e.IsSubagent {
@@ -1131,6 +1525,7 @@ func (a *App) onPermissionRequest(ctx context.Context, req acp.PermissionRequest
 
 	a.mu.Lock()
 	a.closeTransientPanelsLocked()
+	a.subagents.ViewingRef = ""
 	if req.ToolCall.ToolCallID == "" {
 		if req.RequestID != "" {
 			req.ToolCall.ToolCallID = "perm_" + sanitizeKey(req.RequestID)
@@ -1195,6 +1590,7 @@ func (a *App) resolvePermissionLocked(allow bool, always bool, cancelTurn bool) 
 	var outcome acp.PermissionOutcome
 	var badge ui.Approval
 	if cancelTurn {
+		a.clearPendingSteerFlagsLocked()
 		outcome = acp.PermissionOutcome{Outcome: "cancelled"}
 		badge = ui.Denied
 	} else {
@@ -1310,6 +1706,65 @@ func readDiskSnippetSource(rawPath, cwd string) string {
 		return ""
 	}
 	return string(data)
+}
+
+func extractPlanEntriesFromToolCall(tc acp.ToolCallPayload) []acp.PlanEntry {
+	if entries := extractPlanEntriesFromArgs(tc.Args); len(entries) > 0 {
+		return entries
+	}
+	trimmed := bytes.TrimSpace(tc.RawInput)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil
+	}
+	var rawArgs map[string]any
+	if json.Unmarshal(trimmed, &rawArgs) != nil {
+		return nil
+	}
+	return extractPlanEntriesFromArgs(rawArgs)
+}
+
+func extractPlanEntriesFromArgs(args map[string]any) []acp.PlanEntry {
+	if len(args) == 0 {
+		return nil
+	}
+	raw, ok := args["steps"]
+	if !ok || raw == nil {
+		raw, ok = args["entries"]
+		if !ok || raw == nil {
+			return nil
+		}
+	}
+	var list []any
+	switch tv := raw.(type) {
+	case []any:
+		list = tv
+	case string:
+		clean := strings.TrimSpace(unquoteTranscriptString(tv))
+		if clean == "" || json.Unmarshal([]byte(clean), &list) != nil {
+			return nil
+		}
+	default:
+		return nil
+	}
+	out := make([]acp.PlanEntry, 0, len(list))
+	for _, elem := range list {
+		m, ok := elem.(map[string]any)
+		if !ok {
+			continue
+		}
+		entry := acp.PlanEntry{
+			Content:  transcriptStringArg(m, "content", "title", "text"),
+			Title:    transcriptStringArg(m, "title"),
+			Phase:    transcriptStringArg(m, "phase", "group", "section", "stage"),
+			Note:     transcriptStringArg(m, "note", "detail"),
+			Status:   transcriptStringArg(m, "status"),
+			Priority: transcriptStringArg(m, "priority"),
+		}
+		if entry.Content != "" {
+			out = append(out, entry)
+		}
+	}
+	return out
 }
 
 func extractQuestionPromptsFromArgs(args map[string]any) []string {

@@ -133,6 +133,10 @@ func (a *App) handleLocalSlashLocked(text string) bool {
 		}
 		return false
 
+	case "queue":
+		go a.SetQueuedMessagesMode(arg)
+		return true
+
 	case "diff":
 		a.StartWorkspaceDiffWithArgsLocked("", arg)
 		return true

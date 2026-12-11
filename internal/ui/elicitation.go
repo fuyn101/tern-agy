@@ -773,16 +773,21 @@ func (a *App) buildElicitationDockNodeLocked(es *elicitationSession) tern.Elemen
 
 	finish := func(accept bool) {
 		var focusBack bool
+		var steers []promptLaunch
 		a.mu.Lock()
 		if len(a.elicQueue) > 0 && a.elicQueue[0] == es {
 			a.resolveElicitationLocked(accept)
 			focusBack = len(a.elicQueue) == 0
+			if accept {
+				steers = a.dispatchPendingSteersLocked()
+			}
 		}
 		a.mu.Unlock()
 		a.requestRedraw()
 		if focusBack {
 			a.focusComposer()
 		}
+		a.launchPrompts(steers)
 	}
 
 	var rows []tern.Element
@@ -1142,11 +1147,15 @@ func (a *App) buildNativeQuestionsLocked(es *elicitationSession) tern.Element {
 			OnAction: map[string]func(*tern.Action){
 				"next": func(*tern.Action) {
 					var focusBack bool
+					var steers []promptLaunch
 					a.mu.Lock()
 					if len(a.elicQueue) > 0 && a.elicQueue[0] == es && es.Step < len(es.Questions) {
 						if done, accept := es.confirmCurrentStep(&es.Questions[es.Step]); done {
 							a.resolveElicitationLocked(accept)
 							focusBack = len(a.elicQueue) == 0
+							if accept {
+								steers = a.dispatchPendingSteersLocked()
+							}
 						}
 					}
 					a.mu.Unlock()
@@ -1154,6 +1163,7 @@ func (a *App) buildNativeQuestionsLocked(es *elicitationSession) tern.Element {
 					if focusBack {
 						a.focusComposer()
 					}
+					a.launchPrompts(steers)
 				},
 				"back": func(*tern.Action) {
 					a.mu.Lock()
@@ -1166,11 +1176,15 @@ func (a *App) buildNativeQuestionsLocked(es *elicitationSession) tern.Element {
 				},
 				"skip": func(*tern.Action) {
 					var focusBack bool
+					var steers []promptLaunch
 					a.mu.Lock()
 					if len(a.elicQueue) > 0 && a.elicQueue[0] == es && es.Step < len(es.Questions) {
 						if done, accept := es.skipCurrentStep(&es.Questions[es.Step]); done {
 							a.resolveElicitationLocked(accept)
 							focusBack = len(a.elicQueue) == 0
+							if accept {
+								steers = a.dispatchPendingSteersLocked()
+							}
 						}
 					}
 					a.mu.Unlock()
@@ -1178,9 +1192,11 @@ func (a *App) buildNativeQuestionsLocked(es *elicitationSession) tern.Element {
 					if focusBack {
 						a.focusComposer()
 					}
+					a.launchPrompts(steers)
 				},
 				"submit": func(ev *tern.Action) {
 					var focusBack bool
+					var steers []promptLaunch
 					a.mu.Lock()
 					if len(a.elicQueue) > 0 && a.elicQueue[0] == es {
 						if m, ok := ev.Value.(map[string]any); ok {
@@ -1190,12 +1206,14 @@ func (a *App) buildNativeQuestionsLocked(es *elicitationSession) tern.Element {
 						}
 						a.resolveElicitationLocked(true)
 						focusBack = len(a.elicQueue) == 0
+						steers = a.dispatchPendingSteersLocked()
 					}
 					a.mu.Unlock()
 					a.requestRedraw()
 					if focusBack {
 						a.focusComposer()
 					}
+					a.launchPrompts(steers)
 				},
 			},
 		},

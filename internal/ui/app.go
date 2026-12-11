@@ -127,9 +127,10 @@ type App struct {
 	commands        []acp.SlashCommand
 	localSkills     []LocalSkillSpec
 
-	preferredModel  string
-	preferredEffort string
-	preferredMode   string
+	preferredModel     string
+	preferredEffort    string
+	preferredMode      string
+	queuedMessagesMode string
 
 	modelValue  string
 	modelLabel  string
@@ -154,6 +155,9 @@ type App struct {
 	replaying       bool
 	creatingSession bool
 	running         bool
+	bangRunning     bool
+	promptSeq       uint64
+	inFlightPrompts map[uint64]*inFlightPrompt
 	turnStart       time.Time
 	seqCounter      int
 
@@ -162,6 +166,9 @@ type App struct {
 	blobCache         map[string]string
 	refreshingNotices map[string]bool
 	usageReports      map[string]*UsageReport
+	latestUsage       *UsageReport
+	latestUsageAt     time.Time
+	quotaInFlight     bool
 	localCmdCancel    context.CancelFunc
 	permQueue         []*pendingPermission
 	elicQueue         []*elicitationSession
@@ -170,6 +177,7 @@ type App struct {
 	completion     CompletionState
 	picker         *PickerMenu
 	swarm          SwarmState
+	subagents      SubagentState
 	showShortcuts  bool
 	toasts         []toastNotice
 	toastSeq       int
@@ -223,6 +231,11 @@ func NewApp(parent context.Context, opts Options) *App {
 		displayModel,
 	)
 
+	queuedMode := "queue"
+	if prefs.HasQueuedMessages {
+		queuedMode = firstNonEmptyStr(acp.NormalizeQueuedMessages(prefs.QueuedMessages), "queue")
+	}
+
 	a := &App{
 		opts:            opts,
 		logger:          logger,
@@ -241,10 +254,11 @@ func NewApp(parent context.Context, opts Options) *App {
 		canLoadSession:  true,
 		modelThoughts:   make(map[string]ModelThoughtSpec),
 		localSkills:     initialSkills,
-		preferredModel:  prefModel,
-		preferredEffort: prefEffort,
-		preferredMode:   prefMode,
-		modelValue:      prefModel,
+		preferredModel:     prefModel,
+		preferredEffort:    prefEffort,
+		preferredMode:      prefMode,
+		queuedMessagesMode: queuedMode,
+		modelValue:         prefModel,
 		modelLabel:      displayModel,
 		effortValue:     prefEffort,
 		effortLabel:     strings.ToLower(prefEffort),
@@ -252,7 +266,9 @@ func NewApp(parent context.Context, opts Options) *App {
 		modeLabel:       prettyModeName(prefMode),
 		toolIndex:       make(map[string]*TurnItem),
 		foldOverrides:   make(map[string]bool),
+		inFlightPrompts: make(map[uint64]*inFlightPrompt),
 		swarm:           newSwarmState(),
+		subagents:       newSubagentState(),
 		autoFold:        true,
 		lastAct:         Activity{State: "idle"},
 	}
@@ -452,6 +468,7 @@ func (a *App) Shutdown() {
 	a.client = nil
 	a.connEpoch++
 	a.sessionEpoch++
+	clear(a.inFlightPrompts)
 	bangCancel := a.localCmdCancel
 	a.localCmdCancel = nil
 	a.drainBlockedRequestsLocked(true)
@@ -502,11 +519,75 @@ func (a *App) bumpViewCacheLocked() {
 	a.viewCacheEpoch++
 }
 
+func (a *App) effectiveContextUsageLocked() (used, win int64, subagentName string) {
+	win = a.contextWindow
+	if a.subagents.ViewingRef != "" {
+		if rec := a.subagents.RecordByRef(a.subagents.ViewingRef); rec != nil && rec.ContextTokens > 0 {
+			if win <= 0 {
+				win = inferDefaultContextWindow(rec.Model, a.modelValue, a.modelLabel)
+			}
+			return rec.ContextTokens, win, rec.DisplayName
+		}
+	}
+	used = a.usedTokens
+	if used <= 0 && a.subagents.ParentContextTokens > 0 {
+		used = a.subagents.ParentContextTokens
+	}
+	if used > 0 && win <= 0 {
+		win = inferDefaultContextWindow(a.modelValue, a.modelLabel)
+	}
+	return used, win, ""
+}
+
+func inferDefaultContextWindow(models ...string) int64 {
+	for _, model := range models {
+		lower := strings.ToLower(strings.TrimSpace(model))
+		if strings.Contains(lower, "gemini") {
+			return 1_048_576
+		}
+	}
+	return 0
+}
+
+func (a *App) applyParentTranscriptTelemetryLocked() bool {
+	changed := false
+	if pCtx := a.subagents.ParentContextTokens; pCtx > 0 {
+		if a.usedTokens <= 0 {
+			a.usedTokens = pCtx
+			if a.contextWindow <= 0 {
+				a.contextWindow = inferDefaultContextWindow(a.modelValue, a.modelLabel)
+			}
+			changed = true
+		} else if a.subagents.HasActive() && a.usedTokens < pCtx/2 {
+			// Restore parent context when `agy acp` emits a smaller child subagent usage_update.
+			a.usedTokens = pCtx
+			changed = true
+		}
+	}
+	if len(a.plan) == 0 && len(a.subagents.ParentPlan) > 0 && planHasOpenEntries(a.subagents.ParentPlan) {
+		a.plan = slices.Clone(a.subagents.ParentPlan)
+		changed = true
+	}
+	return changed
+}
+
+func planHasOpenEntries(entries []acp.PlanEntry) bool {
+	for _, p := range entries {
+		switch strings.ToLower(strings.TrimSpace(p.Status)) {
+		case "completed", "done", "dropped", "skipped", "cancelled":
+		default:
+			return true
+		}
+	}
+	return false
+}
+
 func (a *App) isComposerActiveLocked() bool {
 	return len(a.permQueue) == 0 &&
 		len(a.elicQueue) == 0 &&
 		a.picker == nil &&
-		!a.swarm.BoardOpen
+		!a.swarm.BoardOpen &&
+		!a.subagents.TapeOpen
 }
 
 func (a *App) closeTransientPanelsLocked() {
@@ -521,6 +602,11 @@ func (a *App) closeTransientPanelsLocked() {
 		a.swarm.LightboxIndex = -1
 		a.forceFocus = true
 	}
+	if a.subagents.TapeOpen {
+		a.subagents.TapeOpen = false
+		a.forceFocus = true
+	}
+	a.subagents.PeekRef = ""
 	a.showShortcuts = false
 	a.completion.Close()
 }
@@ -536,6 +622,8 @@ func (a *App) activeFocusTargetLocked() string {
 				return swarmReplyInputID
 			}
 		}
+		return ""
+	case a.subagents.TapeOpen:
 		return ""
 	case len(a.permQueue) > 0:
 		return ""
@@ -579,7 +667,8 @@ func (a *App) renderLoop() {
 			pruned := a.pruneToastsLocked(time.Now())
 			a.mu.Unlock()
 			swarmChanged := a.pollSwarmUnlocked()
-			if !pruned && !swarmChanged {
+			subagentsChanged := a.pollSubagentsUnlocked()
+			if !pruned && !swarmChanged && !subagentsChanged {
 				continue
 			}
 		case <-a.redraw:

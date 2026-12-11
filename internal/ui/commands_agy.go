@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -486,6 +487,215 @@ func (a *App) StartAccountUsageLocked(replaceItemID string) string {
 	return itemID
 }
 
+const quotaCacheTTL = 60 * time.Second
+
+func (a *App) storeLatestUsageLocked(report *UsageReport, now time.Time) {
+	a.latestUsageAt = now
+	if report == nil || len(report.Groups) == 0 {
+		return
+	}
+	a.latestUsage = report
+	if a.picker != nil && a.picker.ConfigID == "model" && !a.picker.Loading {
+		selID := a.picker.selectedIDLocked(a.picker.VisibleIndices())
+		a.picker.Columns = a.buildModelPickerColumnsLocked()
+		a.picker.Items = a.buildConfigChoicesLocked("model")
+		if selID != "" {
+			for vi, idx := range a.picker.VisibleIndices() {
+				if a.picker.Items[idx].ID == selID {
+					a.picker.Sel = vi
+					break
+				}
+			}
+		}
+	}
+}
+
+func (a *App) scheduleQuotaRefreshLocked(force bool) {
+	now := time.Now()
+	if a.exitRequested || a.authRequired || a.quotaInFlight || a.sessionID == "" {
+		return
+	}
+	// Avoid shelling out to the host's live `agy usage --json` in synthetic ACP
+	// unit tests that inject a fake backend without wiring `RunAgyCLI`.
+	if a.opts.StartBackend != nil && a.opts.RunAgyCLI == nil {
+		return
+	}
+	if !force && !a.latestUsageAt.IsZero() && now.Sub(a.latestUsageAt) < quotaCacheTTL {
+		return
+	}
+	a.quotaInFlight = true
+	go a.refreshQuotaCacheWorker()
+}
+
+// RefreshQuotaCacheAsync quietly updates `latestUsage` from `agy usage --json`,
+// bounded by `quotaCacheTTL` unless force is true.
+func (a *App) RefreshQuotaCacheAsync(force bool) {
+	a.mu.Lock()
+	a.scheduleQuotaRefreshLocked(force)
+	a.mu.Unlock()
+}
+
+func (a *App) refreshQuotaCacheWorker() {
+	ctx, cancel := context.WithTimeout(a.ctx, 15*time.Second)
+	defer cancel()
+
+	out, _ := a.execAgyCLI(ctx, true, "usage", "--json")
+	report, parseErr := ParseUsageJSON(out)
+
+	a.mu.Lock()
+	a.quotaInFlight = false
+	now := time.Now()
+	updated := false
+	if parseErr == nil && report != nil && len(report.Groups) > 0 && !a.exitRequested && !a.authRequired {
+		a.storeLatestUsageLocked(report, now)
+		updated = true
+	} else {
+		a.latestUsageAt = now
+	}
+	a.mu.Unlock()
+	if updated {
+		a.requestRedraw()
+	}
+}
+
+func matchUsageGroupForModel(report *UsageReport, modelID, modelLabel string) *UsageGroup {
+	if report == nil || len(report.Groups) == 0 {
+		return nil
+	}
+	lowerModel := strings.ToLower(strings.TrimSpace(modelID + " " + modelLabel))
+	cleanLabel := strings.ToLower(strings.TrimSpace(modelLabel))
+	isThirdParty := strings.Contains(lowerModel, "claude") ||
+		strings.Contains(lowerModel, "gpt") ||
+		strings.Contains(lowerModel, "openai")
+	isGeminiFamily := strings.Contains(lowerModel, "gemini") ||
+		strings.Contains(lowerModel, "orchestrator")
+
+	for i := range report.Groups {
+		g := &report.Groups[i]
+		hay := strings.ToLower(g.Name + " " + g.Description)
+		switch {
+		case isThirdParty:
+			if strings.Contains(hay, "claude") || strings.Contains(hay, "gpt") || strings.Contains(hay, "3p") {
+				return g
+			}
+		case isGeminiFamily:
+			if strings.Contains(hay, "gemini") || strings.Contains(hay, "orchestrator") {
+				return g
+			}
+		}
+	}
+	if cleanLabel != "" {
+		for i := range report.Groups {
+			g := &report.Groups[i]
+			if strings.Contains(strings.ToLower(g.Description), cleanLabel) {
+				return g
+			}
+		}
+	}
+	if lowerModel == "" || lowerModel == "auto" {
+		return &report.Groups[0]
+	}
+	return nil
+}
+
+func extractQuotaWindowBuckets(g *UsageGroup) (fiveH, weekly *UsageBucket) {
+	if g == nil {
+		return nil, nil
+	}
+	for i := range g.Buckets {
+		b := &g.Buckets[i]
+		key := strings.ToLower(strings.TrimSpace(b.Window + " " + b.ID + " " + b.Name))
+		switch {
+		case fiveH == nil && (strings.Contains(key, "5h") || strings.Contains(key, "five hour") || strings.Contains(key, "5-hour")):
+			fiveH = b
+		case weekly == nil && strings.Contains(key, "week"):
+			weekly = b
+		}
+	}
+	return fiveH, weekly
+}
+
+func quotaPctInt(rem float64) int {
+	clamped := max(0.0, min(1.0, rem))
+	return int(math.Round(clamped * 100))
+}
+
+func quotaCompactTone(buckets ...*UsageBucket) ui.Tone {
+	lowest := 1.0
+	seen := false
+	for _, b := range buckets {
+		if b == nil {
+			continue
+		}
+		rem := max(0.0, min(1.0, b.RemainingFraction))
+		if !seen || rem < lowest {
+			lowest = rem
+			seen = true
+		}
+	}
+	if !seen || lowest >= 0.25 {
+		return ""
+	}
+	if lowest < 0.10 {
+		return ui.ToneError
+	}
+	return ui.ToneWarning
+}
+
+func quotaFactRich(b *UsageBucket) ui.Rich {
+	if b == nil {
+		return ui.Spans(ui.Span{T: "—", S: "dim"})
+	}
+	rem := max(0.0, min(1.0, b.RemainingFraction))
+	style := "muted"
+	switch {
+	case rem < 0.10:
+		style = "error"
+	case rem < 0.25:
+		style = "warning"
+	}
+	return ui.Spans(ui.Span{T: fmt.Sprintf("%d%%", quotaPctInt(rem)), S: style})
+}
+
+func formatQuotaGroupSummary(g *UsageGroup, now time.Time) string {
+	if g == nil {
+		return ""
+	}
+	fiveH, weekly := extractQuotaWindowBuckets(g)
+	var parts []string
+	if fiveH != nil {
+		s := fmt.Sprintf("5h %d%%", quotaPctInt(fiveH.RemainingFraction))
+		if resetShort, _ := FormatQuotaResetWindow(fiveH.Window, fiveH.ResetTime, now); resetShort != "" && !strings.Contains(resetShort, "unused") {
+			s += " (" + resetShort + ")"
+		}
+		parts = append(parts, s)
+	}
+	if weekly != nil {
+		s := fmt.Sprintf("week %d%%", quotaPctInt(weekly.RemainingFraction))
+		if resetShort, _ := FormatQuotaResetWindow(weekly.Window, weekly.ResetTime, now); resetShort != "" && !strings.Contains(resetShort, "unused") {
+			s += " (" + resetShort + ")"
+		}
+		parts = append(parts, s)
+	}
+	return strings.Join(parts, " · ")
+}
+
+func (a *App) buildQuotaTooltipLocked(now time.Time) string {
+	if a.latestUsage == nil || len(a.latestUsage.Groups) == 0 {
+		return ""
+	}
+	var lines []string
+	for i := range a.latestUsage.Groups {
+		g := &a.latestUsage.Groups[i]
+		summary := formatQuotaGroupSummary(g, now)
+		if summary != "" {
+			lines = append(lines, firstNonEmptyStr(g.Name, "Quota")+": "+summary)
+		}
+	}
+	lines = append(lines, "Click to open & refresh /usage")
+	return strings.Join(lines, "\n")
+}
+
 // ShowAccountUsage triggers an immediate inline loading state and asynchronously
 // fetches `agy usage --json` without flashing any console window.
 func (a *App) ShowAccountUsage(replaceItemID string) {
@@ -530,6 +740,7 @@ func (a *App) fetchAndReplaceAccountUsage(itemID string) {
 		}
 		a.usageReports[itemID] = report
 		now := time.Now()
+		a.storeLatestUsageLocked(report, now)
 		a.finishNoticeRefreshLocked(itemID, func(id string) tern.Element {
 			return buildUsageCardWithState(id, report, tier, now, false, func() {
 				go a.ShowAccountUsage(id)

@@ -23,6 +23,7 @@ func (a *App) HandleKey(k tern.Key) error {
 	var swarmSubmitText string
 	var swarmOpenSessionID string
 	var swarmOpenSessionLabel string
+	var pendingSteers []promptLaunch
 	a.mu.Lock()
 	defer func() {
 		a.mu.Unlock()
@@ -30,6 +31,7 @@ func (a *App) HandleKey(k tern.Key) error {
 		if restoreFocus {
 			a.focusComposer()
 		}
+		a.launchPrompts(pendingSteers)
 		if swarmSubmitText != "" {
 			a.pushToast("info", "Sent message to swarm")
 			go a.SubmitPrompt(swarmSubmitText)
@@ -62,6 +64,16 @@ func (a *App) HandleKey(k tern.Key) error {
 		}
 	}
 
+	// 0b. Full-screen Work Tape modal overlay (`omp.overlay.tape`).
+	if a.subagents.TapeOpen {
+		if k.Is("escape") || k.Is("ctrl+c") {
+			a.subagents.TapeOpen = false
+			a.forceFocus = true
+			restoreFocus = true
+		}
+		return nil
+	}
+
 	// 1. Transcript `ui.Tool` (`ToolAsk`) permission confirmation shortcuts.
 	if len(a.permQueue) > 0 {
 		front := a.permQueue[0]
@@ -72,12 +84,15 @@ func (a *App) HandleKey(k tern.Key) error {
 		case k.Is("y"), k.Is("enter"), k.Is("1"):
 			a.resolvePermissionLocked(true, false, false)
 			restoreFocus = len(a.permQueue) == 0
+			pendingSteers = a.dispatchPendingSteersLocked()
 		case (k.Is("a") || k.Is("2")) && offersAlways:
 			a.resolvePermissionLocked(true, true, false)
 			restoreFocus = len(a.permQueue) == 0
+			pendingSteers = a.dispatchPendingSteersLocked()
 		case k.Is("n"), k.Is("3"):
 			a.resolvePermissionLocked(false, false, false)
 			restoreFocus = len(a.permQueue) == 0
+			pendingSteers = a.dispatchPendingSteersLocked()
 		case k.Is("escape"):
 			a.resolvePermissionLocked(false, false, true)
 			restoreFocus = len(a.permQueue) == 0
@@ -108,6 +123,9 @@ func (a *App) HandleKey(k tern.Key) error {
 		if done, accept := front.HandleKey(k); done {
 			a.resolveElicitationLocked(accept)
 			restoreFocus = len(a.elicQueue) == 0
+			if accept {
+				pendingSteers = a.dispatchPendingSteersLocked()
+			}
 		}
 		return nil
 	}
@@ -166,6 +184,10 @@ func (a *App) HandleKey(k tern.Key) error {
 
 	case k.Is("alt+v"):
 		go a.HandleClipboardPaste(true)
+		return nil
+
+	case k.Is("ctrl+p") && !a.completion.Open():
+		go a.OpenConfigPicker("model", "Select Model", ui.IconCpu, "Search models…")
 		return nil
 
 	case k.Is("ctrl+o"):
@@ -230,6 +252,18 @@ func (a *App) HandleKey(k tern.Key) error {
 
 	// 6. Multi-line Composer keys.
 	switch {
+	case k.Is("alt+m"):
+		text := a.composer.String()
+		if strings.TrimSpace(text) != "" || len(a.pendingImages) > 0 {
+			a.composer.Reset()
+			a.completion.Close()
+			a.showShortcuts = false
+			go a.SubmitPromptAlternate(text)
+		} else if a.running && len(a.queue) > 0 {
+			go a.SteerFirstQueued()
+		}
+		return nil
+
 	case k.Is("enter"):
 		if time.Since(a.lastNativeSend) < 80*time.Millisecond {
 			return nil
@@ -254,6 +288,15 @@ func (a *App) HandleKey(k tern.Key) error {
 	case k.Is("escape"):
 		if a.showShortcuts {
 			a.showShortcuts = false
+			return nil
+		}
+		if a.subagents.PeekRef != "" {
+			a.subagents.PeekRef = ""
+			return nil
+		}
+		if a.subagents.ViewingRef != "" {
+			a.closeSubagentViewLocked()
+			restoreFocus = true
 			return nil
 		}
 		if a.running {
@@ -316,6 +359,10 @@ func (a *App) HandleKey(k tern.Key) error {
 		a.composer.cursor = a.composer.LineEnd()
 
 	case k.Is("up"):
+		if a.composer.Empty() && len(a.queue) > 0 {
+			a.RecallLastQueuedLocked()
+			return nil
+		}
 		if !a.composer.MoveLine(-1) {
 			a.composer.BrowseHistory(-1)
 		}

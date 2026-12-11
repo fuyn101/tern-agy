@@ -277,6 +277,7 @@ func (a *App) ensureSession(ctx context.Context) (*acp.Client, string, error) {
 	}
 	a.creatingSession = false
 	a.applySessionStateLocked(st)
+	a.scheduleQuotaRefreshLocked(false)
 	a.mu.Unlock()
 	a.requestRedraw()
 
@@ -315,6 +316,12 @@ func (a *App) ensureConnectedAndLoad(ctx context.Context, targetSessionID string
 	a.lastSessionID = ""
 	a.swarm.Reset()
 	a.swarm.SyncFromDiskWithWorkspace(targetSessionID, a.opts.HomeDir, a.opts.BrainRoots, a.cwd)
+	a.subagents.Reset()
+	a.subagents.SyncFromDisk(targetSessionID, a.opts.HomeDir, a.opts.BrainRoots, &a.swarm, false)
+	a.applyParentTranscriptTelemetryLocked()
+	clear(a.inFlightPrompts)
+	a.bangRunning = false
+	a.running = false
 	a.mu.Unlock()
 	a.requestRedraw()
 
@@ -360,6 +367,7 @@ func (a *App) ensureConnectedAndLoad(ctx context.Context, targetSessionID string
 	if err == nil {
 		a.clearAuthErrorLocked()
 		a.applySessionStateLocked(st)
+		a.scheduleQuotaRefreshLocked(false)
 		if customTitle != "" {
 			a.sessionName = customTitle
 			tty = a.tty
@@ -498,6 +506,10 @@ func (a *App) applySessionStateLocked(st *acp.SessionState) {
 		a.sessionID = st.SessionID
 		if changedSID && a.swarm.InspectSessionID == "" {
 			a.swarm.SyncFromDiskWithWorkspace(st.SessionID, a.opts.HomeDir, a.opts.BrainRoots, a.cwd)
+		}
+		if changedSID {
+			a.subagents.SyncFromDisk(st.SessionID, a.opts.HomeDir, a.opts.BrainRoots, &a.swarm, false)
+			a.applyParentTranscriptTelemetryLocked()
 		}
 	}
 	a.observeSessionCatalogLocked(st)
@@ -926,8 +938,50 @@ func (a *App) setThoughtConfigOptionLocked(current string, choices []acp.ConfigC
 
 // OpenConfigPicker opens the native `ui.Picker` directly at the `Layer` root for
 // `/model`, `/effort` (`thought_level`), or `/mode`.
+// CycleEffort advances the active `thought_level` option to the next supported
+// rung when the active model exposes configurable reasoning effort.
+func (a *App) CycleEffort() {
+	a.mu.Lock()
+	opt, ok := acp.FindConfig(a.configOpts, "thought_level")
+	if !ok || len(opt.Options) == 0 {
+		a.mu.Unlock()
+		return
+	}
+	levels := make([]string, 0, len(opt.Options))
+	for _, ch := range opt.Options {
+		if ch.Value != "" {
+			levels = append(levels, ch.Value)
+		}
+	}
+	cur := firstNonEmptyStr(opt.CurrentValue, a.effortValue)
+	a.mu.Unlock()
+	if len(levels) == 0 {
+		return
+	}
+	idx := slices.IndexFunc(levels, func(v string) bool { return strings.EqualFold(v, cur) })
+	next := levels[(idx+1)%len(levels)]
+	a.SetOptionByUser("thought_level", next)
+}
+
+func (a *App) buildModelPickerColumnsLocked() []ui.PickerColumn {
+	ctxPriority := 80.0
+	cols := []ui.PickerColumn{
+		{ID: "ctx", Head: "Context", Format: ui.FormatNum, Priority: &ctxPriority},
+	}
+	if a.latestUsage != nil && len(a.latestUsage.Groups) > 0 {
+		q5hPriority := 65.0
+		qWkPriority := 70.0
+		cols = append(cols,
+			ui.PickerColumn{ID: "q5h", Head: "5h", Format: ui.FormatDim, Priority: &q5hPriority, Min: 4},
+			ui.PickerColumn{ID: "qwk", Head: "Week", Format: ui.FormatDim, Priority: &qWkPriority, Min: 4},
+		)
+	}
+	return cols
+}
+
 func (a *App) OpenConfigPicker(configID, title string, icon ui.IconName, placeholder string) {
 	menu := &PickerMenu{
+		ConfigID:    configID,
 		Title:       title,
 		Subtitle:    "Antigravity ACP",
 		Icon:        icon,
@@ -935,7 +989,51 @@ func (a *App) OpenConfigPicker(configID, title string, icon ui.IconName, placeho
 		Noun:        "options",
 		Loading:     true,
 	}
+	switch configID {
+	case "model":
+		menu.Title = ""
+		menu.Subtitle = ""
+		menu.Icon = ui.IconCpu
+		menu.Size = ui.SizeMD
+		menu.Layout = ui.LayoutRows
+		menu.Anchor = "composer"
+		menu.Density = "snug"
+		menu.Search = "list"
+		menu.Noun = "models"
+		menu.Placeholder = "Search models…"
+		menu.PrimaryLabel = "Use"
+		menu.LevelFn = a.buildModelPickerLevelLocked
+		menu.OnLevel = func(val string) {
+			a.SetOptionByUser("thought_level", val)
+		}
+	case "mode":
+		menu.Title = "Execution Mode"
+		menu.Subtitle = ""
+		menu.Icon = ui.IconSliders
+		menu.Size = ui.SizeMD
+		menu.Layout = ui.LayoutRows
+		menu.Anchor = "composer"
+		menu.Density = "snug"
+		menu.HideQuery = true
+		menu.Noun = "modes"
+		menu.PrimaryLabel = "Switch"
+	case "thought_level":
+		menu.Title = "Thinking Level"
+		menu.Subtitle = ""
+		menu.Icon = ui.IconBrain
+		menu.Size = ui.SizeMD
+		menu.Layout = ui.LayoutRows
+		menu.Anchor = "composer"
+		menu.Density = "snug"
+		menu.HideQuery = true
+		menu.Noun = "levels"
+		menu.PrimaryLabel = "Apply"
+	}
 	a.mu.Lock()
+	if configID == "model" {
+		menu.Columns = a.buildModelPickerColumnsLocked()
+		a.scheduleQuotaRefreshLocked(false)
+	}
 	choices := a.buildConfigChoicesLocked(configID)
 	hasOpts := len(choices) > 0
 	if !hasOpts && configID == "thought_level" && len(a.configOpts) > 0 {
@@ -987,27 +1085,241 @@ func (a *App) OpenConfigPicker(configID, title string, icon ui.IconName, placeho
 	}
 }
 
+func isOrchestratorModel(id, label string) bool {
+	return strings.Contains(strings.ToLower(id+" "+label), "orchestrator")
+}
+
+func formatOrchestratorLabel(label string) string {
+	trimmed := strings.TrimSpace(label)
+	if strings.HasPrefix(strings.ToLower(trimmed), "orchestrator (") && strings.HasSuffix(trimmed, ")") {
+		tier := strings.TrimSpace(trimmed[len("orchestrator (") : len(trimmed)-1])
+		if tier != "" {
+			return "Orchestrator · " + tier
+		}
+	}
+	return trimmed
+}
+
+func (a *App) buildModelPickerLevelLocked(selectedID string) *PickerLevel {
+	selLabel := ""
+	if opt, ok := acp.FindConfig(a.configOpts, "model"); ok && selectedID != "" {
+		for _, ch := range opt.Options {
+			if ch.Value == selectedID {
+				selLabel = ch.Name
+				break
+			}
+		}
+	}
+	if selectedID != "" && isOrchestratorModel(selectedID, selLabel) {
+		return &PickerLevel{
+			Label:    "Thinking",
+			Icon:     ui.IconBrain,
+			Value:    "auto",
+			Detail:   "managed automatically",
+			Steps:    []PickerLevelStep{{ID: "auto", Label: "auto"}},
+			Disabled: "Orchestrator manages reasoning effort and routing automatically",
+		}
+	}
+	if opt, ok := acp.FindConfig(a.configOpts, "thought_level"); ok && len(opt.Options) > 0 {
+		steps := make([]PickerLevelStep, 0, len(opt.Options))
+		for _, ch := range opt.Options {
+			if ch.Value == "" {
+				continue
+			}
+			steps = append(steps, PickerLevelStep{
+				ID:    ch.Value,
+				Label: firstNonEmptyStr(ch.Name, ch.Value),
+			})
+		}
+		if len(steps) > 0 {
+			return &PickerLevel{
+				Label: "Thinking",
+				Icon:  ui.IconBrain,
+				Value: firstNonEmptyStr(opt.CurrentValue, a.effortValue, steps[0].ID),
+				Steps: steps,
+				Keys:  []string{"left", "right"},
+			}
+		}
+	}
+	if isOrchestratorModel(a.modelValue, a.modelLabel) {
+		return &PickerLevel{
+			Label:    "Thinking",
+			Icon:     ui.IconBrain,
+			Value:    "auto",
+			Detail:   "managed automatically",
+			Steps:    []PickerLevelStep{{ID: "auto", Label: "auto"}},
+			Disabled: "Orchestrator manages reasoning effort and routing automatically",
+		}
+	}
+	return nil
+}
+
+func (a *App) buildModelChoicesLocked(opt acp.ConfigOption) []PickerChoice {
+	type rankedChoice struct {
+		bucket int
+		orig   int
+		choice PickerChoice
+	}
+	ranked := make([]rankedChoice, 0, len(opt.Options))
+	for i, ch := range opt.Options {
+		val := ch.Value
+		rawLabel := firstNonEmptyStr(ch.Name, ch.Value)
+		label := rawLabel
+		desc := strings.TrimSpace(ch.Description)
+		lower := strings.ToLower(val + " " + rawLabel)
+		isCurrent := val == opt.CurrentValue
+
+		pc := PickerChoice{
+			ID:         val,
+			Label:      label,
+			Detail:     firstNonEmptyStr(desc, val),
+			SearchText: joinNonEmptyStr(" ", rawLabel, val, desc),
+			Current:    isCurrent,
+			Title:      joinNonEmptyStr(" — ", rawLabel+" ("+val+")", desc),
+			OnPick: func() {
+				a.SetOptionByUser(opt.ID, val)
+			},
+		}
+		if isCurrent {
+			pc.Dot = ui.ToneSuccess
+		}
+		if ctxWin := inferDefaultContextWindow(val, rawLabel); ctxWin > 0 {
+			pc.Facts = map[string]any{"ctx": ctxWin}
+		}
+		if g := matchUsageGroupForModel(a.latestUsage, val, rawLabel); g != nil {
+			fiveH, weekly := extractQuotaWindowBuckets(g)
+			if fiveH != nil || weekly != nil {
+				if pc.Facts == nil {
+					pc.Facts = make(map[string]any, 2)
+				}
+				pc.Facts["q5h"] = quotaFactRich(fiveH)
+				pc.Facts["qwk"] = quotaFactRich(weekly)
+				if qSummary := formatQuotaGroupSummary(g, time.Now()); qSummary != "" {
+					pc.Title = joinNonEmptyStr("\n", pc.Title, "Quota ("+g.Name+"): "+qSummary)
+				}
+			}
+		}
+
+		bucket := 4
+		switch {
+		case isOrchestratorModel(val, rawLabel):
+			bucket = 1
+			pc.Group = "orchestrator"
+			pc.GroupLabel = "Orchestrator"
+			pc.Label = formatOrchestratorLabel(rawLabel)
+			pc.Mark = &ui.Face{Text: "OR", Seed: "orchestrator", Icon: ui.IconLayers}
+			pc.BadgeChips = []ui.Chip{{Text: "multi-agent", Tone: ui.ToneAccent, Title: "Automatically coordinates planning, reasoning effort, and subagent delegation"}}
+			if desc == "" {
+				pc.Detail = "Auto-routing & effort · " + val
+			} else {
+				pc.Detail = desc
+			}
+			pc.SearchText = joinNonEmptyStr(" ", pc.SearchText, "multi-agent", "auto-routing", "orchestration")
+		case strings.Contains(lower, "gemini"):
+			bucket = 0
+			pc.Group = "google"
+			pc.GroupLabel = "Google Gemini"
+			pc.Mark = &ui.Face{Text: "G", Seed: "google", Icon: "provider:google"}
+			if desc != "" && !strings.EqualFold(desc, val) {
+				pc.Detail = desc
+			} else if !strings.EqualFold(rawLabel, val) {
+				pc.Detail = val
+			} else {
+				pc.Detail = ""
+			}
+		case strings.Contains(lower, "claude"):
+			bucket = 2
+			pc.Group = "anthropic"
+			pc.GroupLabel = "Anthropic Claude"
+			pc.Mark = &ui.Face{Text: "A", Seed: "anthropic", Icon: "provider:anthropic"}
+			if desc != "" {
+				pc.Detail = desc
+			} else if !strings.EqualFold(rawLabel, val) {
+				pc.Detail = val
+			} else {
+				pc.Detail = ""
+			}
+		case strings.Contains(lower, "openai") || strings.Contains(lower, "gpt"):
+			bucket = 3
+			pc.Group = "openai"
+			pc.GroupLabel = "OpenAI"
+			pc.Mark = &ui.Face{Text: "O", Seed: "openai", Icon: "provider:openai"}
+			if desc != "" {
+				pc.Detail = desc
+			} else if !strings.EqualFold(rawLabel, val) {
+				pc.Detail = val
+			} else {
+				pc.Detail = ""
+			}
+		default:
+			pc.Group = "other"
+			pc.GroupLabel = "Other"
+			pc.Icon = ui.IconSparkle
+		}
+		ranked = append(ranked, rankedChoice{bucket: bucket, orig: i, choice: pc})
+	}
+	slices.SortStableFunc(ranked, func(a, b rankedChoice) int {
+		if a.bucket != b.bucket {
+			return a.bucket - b.bucket
+		}
+		return a.orig - b.orig
+	})
+	out := make([]PickerChoice, len(ranked))
+	for i, r := range ranked {
+		out[i] = r.choice
+	}
+	return out
+}
+
+func modeChoiceIcon(val string) ui.IconName {
+	lower := strings.ToLower(strings.TrimSpace(val))
+	switch {
+	case strings.Contains(lower, "plan"):
+		return ui.IconList
+	case strings.Contains(lower, "auto") || strings.Contains(lower, "accept") || strings.Contains(lower, "bypass"):
+		return ui.IconBolt
+	default:
+		return ui.IconShield
+	}
+}
+
 func (a *App) buildConfigChoicesLocked(configID string) []PickerChoice {
 	if opt, ok := acp.FindConfig(a.configOpts, configID); ok && len(opt.Options) > 0 {
+		if configID == "model" {
+			return a.buildModelChoicesLocked(opt)
+		}
 		out := make([]PickerChoice, 0, len(opt.Options))
 		for _, ch := range opt.Options {
 			val := ch.Value
 			label := firstNonEmptyStr(ch.Name, ch.Value)
 			detail := strings.TrimSpace(ch.Description)
-			var badges []string
-			if ch.Name != "" && ch.Value != "" && !strings.EqualFold(ch.Name, ch.Value) {
-				badges = append(badges, ch.Value)
-			}
-			out = append(out, PickerChoice{
+			isCurrent := val == opt.CurrentValue
+			pc := PickerChoice{
 				ID:      val,
 				Label:   label,
 				Detail:  detail,
-				Badges:  badges,
-				Current: val == opt.CurrentValue,
+				Current: isCurrent,
 				OnPick: func() {
 					a.SetOptionByUser(opt.ID, val)
 				},
-			})
+			}
+			if isCurrent {
+				pc.Dot = ui.ToneSuccess
+			}
+			switch configID {
+			case "mode":
+				pc.Icon = modeChoiceIcon(val)
+				if pc.Detail == "" && !strings.EqualFold(label, val) {
+					pc.Detail = val
+				}
+			case "thought_level":
+				pc.Icon = ui.IconBrain
+			default:
+				if ch.Name != "" && ch.Value != "" && !strings.EqualFold(ch.Name, ch.Value) {
+					pc.Badges = []string{ch.Value}
+				}
+			}
+			out = append(out, pc)
 		}
 		return out
 	}
@@ -1017,20 +1329,25 @@ func (a *App) buildConfigChoicesLocked(configID string) []PickerChoice {
 		for _, md := range a.availableModes {
 			val := md.ID
 			label := firstNonEmptyStr(md.Name, prettyModeName(val))
-			var badges []string
-			if !strings.EqualFold(label, val) {
-				badges = append(badges, val)
+			isCurrent := strings.EqualFold(val, a.modeValue)
+			detail := strings.TrimSpace(md.Description)
+			if detail == "" && !strings.EqualFold(label, val) {
+				detail = val
 			}
-			out = append(out, PickerChoice{
+			pc := PickerChoice{
 				ID:      val,
 				Label:   label,
-				Detail:  strings.TrimSpace(md.Description),
-				Badges:  badges,
-				Current: strings.EqualFold(val, a.modeValue),
+				Detail:  detail,
+				Icon:    modeChoiceIcon(val),
+				Current: isCurrent,
 				OnPick: func() {
 					a.SetOptionByUser("mode", val)
 				},
-			})
+			}
+			if isCurrent {
+				pc.Dot = ui.ToneSuccess
+			}
+			out = append(out, pc)
 		}
 		return out
 	}
@@ -1041,14 +1358,17 @@ func (a *App) buildConfigChoicesLocked(configID string) []PickerChoice {
 // listing saved conversations from `agy acp` `session/list`.
 func (a *App) OpenResumePicker() {
 	menu := &PickerMenu{
-		Title:       "Resume Conversation",
-		Subtitle:    pathutil.DisplayPath(a.cwd, ""),
-		Icon:        ui.IconHistory,
-		Size:        ui.SizeLG,
-		Layout:      ui.LayoutCards,
-		Placeholder: "Search saved conversations…",
-		Noun:        "conversations",
-		Loading:     true,
+		Title:        "Resume Conversation",
+		Subtitle:     pathutil.DisplayPath(a.cwd, ""),
+		Icon:         ui.IconHistory,
+		Size:         ui.SizeLG,
+		Layout:       ui.LayoutCards,
+		Placeholder:  "Search saved conversations…",
+		PrimaryLabel: "Resume",
+		EmptyText:    "No sessions in this folder (press Tab for all projects)",
+		Noun:         "conversations",
+		Columns:      []ui.PickerColumn{{ID: "when", Format: ui.FormatTime}},
+		Loading:      true,
 	}
 	a.mu.Lock()
 	a.closeTransientPanelsLocked()
@@ -1099,6 +1419,17 @@ func (a *App) OpenResumePicker() {
 				}
 			}
 			ordered := append(localList, otherList...)
+			folderCount := len(localList)
+			allCount := len(ordered)
+			menu.Tabs = []ui.Tab{
+				{ID: "folder", Label: ui.T("Current folder"), Count: &folderCount},
+				{ID: "all", Label: ui.T("All projects"), Count: &allCount},
+			}
+			if folderCount > 0 {
+				menu.ActiveTab = "folder"
+			} else {
+				menu.ActiveTab = "all"
+			}
 			for _, s := range ordered {
 				sid := s.SessionID
 				serverTitle := firstLineOnly(strings.TrimSpace(s.Title))
@@ -1106,9 +1437,20 @@ func (a *App) OpenResumePicker() {
 				title := firstNonEmptyStr(customTitle, serverTitle, sid)
 				dispDir := pathutil.DisplayPath(s.Cwd, "")
 				ts := shortTimestamp(strings.TrimSpace(s.UpdatedAt))
+				inFolder := pathutil.SameDir(s.Cwd, a.cwd)
+				tabID := "other"
 				var badges []string
-				if pathutil.SameDir(s.Cwd, a.cwd) {
+				if inFolder {
+					tabID = "folder"
 					badges = append(badges, "this folder")
+				}
+				var facts map[string]any
+				if ts != "" {
+					facts = map[string]any{"when": ts}
+				}
+				var dot ui.Tone
+				if sid == curID {
+					dot = ui.ToneSuccess
 				}
 				var pvLines []string
 				pvLines = append(pvLines, "### "+title, "", "- **Session ID**: `"+sid+"`")
@@ -1123,8 +1465,11 @@ func (a *App) OpenResumePicker() {
 				}
 				menu.Items = append(menu.Items, PickerChoice{
 					ID:      sid,
+					Tab:     tabID,
 					Label:   title,
-					Detail:  joinNonEmptyStr(" · ", dispDir, ts),
+					Detail:  dispDir,
+					Dot:     dot,
+					Facts:   facts,
 					Badges:  badges,
 					Current: sid == curID,
 					Preview: strings.Join(pvLines, "\n"),
@@ -1174,11 +1519,14 @@ func (a *App) ResetToNewSession() {
 	a.sessionName = ""
 	a.swarm.Reset()
 	a.swarm.SetWorkspaceDir(a.cwd)
+	a.subagents.Reset()
 	a.usedTokens = 0
 	a.contextWindow = 0
 	a.queue = nil
 	a.pendingImages = nil
 	a.localCmdCancel = nil
+	clear(a.inFlightPrompts)
+	a.bangRunning = false
 	a.running = false
 	a.forceFocus = true
 	a.lastAct = Activity{State: "idle"}
@@ -1334,6 +1682,8 @@ func (a *App) Reconnect() error {
 	a.client = nil
 	a.connEpoch++
 	a.sessionEpoch++
+	clear(a.inFlightPrompts)
+	a.running = a.bangRunning
 	a.sessionID = ""
 	a.connState = "starting"
 	a.connErr = ""
@@ -1510,8 +1860,12 @@ func (a *App) LogoutAccount() error {
 
 	a.mu.Lock()
 	a.sessionEpoch++
+	clear(a.inFlightPrompts)
+	a.running = a.bangRunning
 	a.sessionID = ""
 	a.lastSessionID = ""
+	a.latestUsage = nil
+	a.latestUsageAt = time.Time{}
 	a.authInFlight = false
 	clearedAuthInFlight = true
 	a.authRequired = true

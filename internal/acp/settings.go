@@ -28,14 +28,30 @@ type UserPreferences struct {
 	// Mode is the normalized execution mode ("default", "accept-edits", "auto", "plan"),
 	// or "" when omitted from settings.json.
 	Mode string
+	// QueuedMessages controls behavior when submitting while a turn is active:
+	// "queue" (default, buffer locally) or "send-immediately" (steer active turn).
+	QueuedMessages string
 	// ClearEffort forces SaveUserPreferences to omit any `(Level)` suffix on `"model"`
 	// even when Model previously carried one (used for models without thinking levels).
 	ClearEffort bool
 
-	Exists   bool
-	HasModel bool
-	HasMode  bool
-	ModTime  time.Time
+	Exists            bool
+	HasModel          bool
+	HasMode           bool
+	HasQueuedMessages bool
+	ModTime           time.Time
+}
+
+// NormalizeQueuedMessages maps user/config aliases to "queue" or "send-immediately".
+func NormalizeQueuedMessages(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "queue", "queued", "wait":
+		return "queue"
+	case "send-immediately", "immediate", "immediately", "steer":
+		return "send-immediately"
+	default:
+		return ""
+	}
 }
 
 // SettingsPath resolves `<homeDir>/.gemini/antigravity-cli/settings.json`,
@@ -89,10 +105,11 @@ func LoadUserPreferences(homeDir string) (UserPreferences, error) {
 	}
 
 	var doc struct {
-		Model     string  `json:"model"`
-		Effort    string  `json:"effort"`
-		AgentMode *string `json:"agentMode"`
-		Mode      *string `json:"mode"`
+		Model          string  `json:"model"`
+		Effort         string  `json:"effort"`
+		AgentMode      *string `json:"agentMode"`
+		Mode           *string `json:"mode"`
+		QueuedMessages *string `json:"queuedMessages"`
 	}
 	if err := json.Unmarshal(trimmed, &doc); err != nil {
 		return UserPreferences{}, fmt.Errorf("parse %s: %w", settingsPath, err)
@@ -125,6 +142,13 @@ func LoadUserPreferences(homeDir string) (UserPreferences, error) {
 			prefs.Mode = "default"
 		} else {
 			prefs.Mode = v
+		}
+	}
+
+	if doc.QueuedMessages != nil {
+		if qm := NormalizeQueuedMessages(*doc.QueuedMessages); qm != "" {
+			prefs.HasQueuedMessages = true
+			prefs.QueuedMessages = qm
 		}
 	}
 
@@ -190,6 +214,18 @@ func SaveUserPreferences(homeDir string, patch UserPreferences) error {
 			}
 			doc["agentMode"] = encodedMode
 			delete(doc, "mode")
+			changed = true
+		}
+	}
+
+	// 3. Compute desired `"queuedMessages"` mode update (if requested in patch).
+	if qm := NormalizeQueuedMessages(patch.QueuedMessages); qm != "" {
+		if !rawJSONStringEquals(doc["queuedMessages"], qm) {
+			encodedVal, err := marshalStringRaw(qm)
+			if err != nil {
+				return err
+			}
+			doc["queuedMessages"] = encodedVal
 			changed = true
 		}
 	}

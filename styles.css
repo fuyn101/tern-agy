@@ -94,6 +94,10 @@
 	box-sizing: border-box;
 }
 
+.sf-region[data-surface='tagy.chat'] .sf-row[data-role='omp.hud.activity'] > .sf-checklist[data-role='omp.hud.todo'] {
+	margin-left: auto;
+}
+
 .sf-region[data-surface='tagy.chat'] .sf-row[data-role='tagy.inline.working'] {
 	padding: 4px 2px 2px;
 	opacity: 0.92;
@@ -507,4 +511,82 @@
 	.sf-region[data-surface='tagy.chat'] .sf-col[data-role='tagy.swarm.shot.card']:hover {
 		transform: none;
 	}
+}
+
+/* Read-only live subagent transcript viewer header & reply cards (opened from `omp.tray`). */
+.sf-region[data-surface='tagy.chat'] .sf-col[data-role='tagy.subagent.head'] {
+	width: 100%;
+	padding: 12px 14px;
+	margin-bottom: 10px;
+	border-radius: 12px;
+	background:
+		linear-gradient(135deg, color-mix(in oklab, var(--tagy-blue) 8%, var(--card, var(--well))), color-mix(in oklab, var(--tagy-cyan) 4%, var(--card, var(--well))));
+	box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--tagy-blue) 24%, var(--l2));
+	box-sizing: border-box;
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-card[data-role='tagy.subagent.reply'] {
+	border-radius: 12px;
+	background: color-mix(in oklab, var(--tagy-green) 6%, var(--card, var(--well)));
+	box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--tagy-green) 26%, var(--l2));
+}
+
+.sf-region[data-surface='tagy.chat'] .sf-card[data-role='tagy.subagent.msg'] {
+	border-radius: 12px;
+	box-shadow: inset 0 0 0 1px var(--l2);
+}
+
+/* Targeted fix for Tern's built-in ACP permission modal where `.sf-item-ic` overlaps `.sf-item-label`. */
+.sf-list[data-id='layer.permission.body.options'][data-role='omp.ask.options'] .sf-item[data-role='omp.ask.option'] {
+	display: grid;
+	grid-template-columns: 18px minmax(0, 1fr) auto auto;
+	column-gap: 10px;
+	row-gap: 0;
+	align-items: center;
+}
+
+.sf-list[data-id='layer.permission.body.options'][data-role='omp.ask.options'] .sf-item[data-role='omp.ask.option'] > .sf-item-ic {
+	grid-column: 1;
+	grid-row: 1 / span 2;
+	position: static;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 16px;
+	height: 16px;
+	margin: 0;
+}
+
+.sf-list[data-id='layer.permission.body.options'][data-role='omp.ask.options'] .sf-item[data-role='omp.ask.option'] > .sf-item-label {
+	grid-column: 2;
+	grid-row: 1;
+	min-width: 0;
+}
+
+.sf-list[data-id='layer.permission.body.options'][data-role='omp.ask.options'] .sf-item[data-role='omp.ask.option'] > .sf-item-detail {
+	grid-column: 2;
+	grid-row: 2;
+	min-width: 0;
+}
+
+.sf-list[data-id='layer.permission.body.options'][data-role='omp.ask.options'] .sf-item[data-role='omp.ask.option'] > .sf-item-value {
+	grid-column: 3;
+	grid-row: 1 / span 2;
+}
+
+.sf-list[data-id='layer.permission.body.options'][data-role='omp.ask.options'] .sf-item[data-role='omp.ask.option'] > .sf-item-hint {
+	grid-column: 4;
+	grid-row: 1 / span 2;
+}
+
+.sf-list[data-id='layer.permission.body.options'][data-role='omp.ask.options'] .sf-item[data-role='omp.ask.option'] > .sf-hidden {
+	display: none;
+}
+
+.sf-md[data-id='layer.permission.body.question'][data-role='omp.ask.question'] .md p {
+	font-family: var(--mono);
+	font-size: 13px;
+	line-height: 1.45;
+	font-weight: 500;
+	overflow-wrap: anywhere;
 }
