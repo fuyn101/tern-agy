@@ -80,6 +80,12 @@ type ToolEntry struct {
 	QuestionPrompts []string
 	QuestionSummary []QuestionAnswer
 
+	// Orchestration tool metadata (`manage_subagents`, `send_message`, `define_subagent`).
+	OrchKind      string // "manage_list", "manage_kill", "manage_kill_all", "send_message", "define_subagent"
+	OrchTargetIDs []string
+	OrchBody      string
+	OrchRows      []managedSubagentSnapshot
+
 	// Subagent / Swarm / Workflow metadata extracted from live ACP tool calls.
 	IsSubagent             bool
 	SubagentConversationID string
@@ -1299,9 +1305,8 @@ func (a *App) upsertToolCallLocked(tc acp.ToolCallPayload, now time.Time) {
 		}
 		a.attachIncomingImagesLocked(&e.Images, "timg", toolImgs, e.seenImageKeys)
 	}
-	if strings.EqualFold(e.Name, "update_steps") ||
-		strings.EqualFold(e.Name, "default_api:update_steps") ||
-		strings.EqualFold(strings.TrimSpace(e.Title), "Run update_steps") {
+	lowerTool := canonicalToolName(e.Name, e.Title)
+	if lowerTool == "update_steps" {
 		e.IsPlan = true
 		if entries := extractPlanEntriesFromToolCall(tc); len(entries) > 0 {
 			a.plan = entries
@@ -1314,7 +1319,7 @@ func (a *App) upsertToolCallLocked(tc acp.ToolCallPayload, now time.Time) {
 			}
 		}
 	}
-	if strings.EqualFold(e.Name, "swarm") {
+	if lowerTool == "swarm" {
 		a.swarm.ObserveToolCall(tc.Args)
 		if effSID := a.swarm.EffectiveSessionID(a.sessionID); effSID != "" {
 			a.swarm.SyncFromDiskWithWorkspace(effSID, a.opts.HomeDir, a.opts.BrainRoots, a.cwd)
@@ -1333,7 +1338,7 @@ func (a *App) upsertToolCallLocked(tc acp.ToolCallPayload, now time.Time) {
 			}
 		}
 		a.bumpViewCacheLocked()
-	} else if a.sessionID != "" && (strings.EqualFold(e.Name, "manage_subagents") || strings.EqualFold(e.Name, "send_message")) {
+	} else if a.sessionID != "" && (lowerTool == "manage_subagents" || lowerTool == "send_message") {
 		if a.subagents.SyncFromDisk(a.sessionID, a.opts.HomeDir, a.opts.BrainRoots, &a.swarm, false) {
 			a.bumpViewCacheLocked()
 		}
@@ -1370,18 +1375,26 @@ func (a *App) promoteLeadingPendingToolLocked(turn *ConversationTurn, now time.T
 }
 
 func populateToolPresentation(e *ToolEntry, tc acp.ToolCallPayload, cwd string) {
-	lowerName := strings.ToLower(e.Name)
+	if code, ok := tc.ExtractExitCode(); ok {
+		e.ExitCode = &code
+	}
+	if out := tc.ExtractOutputText(); out != "" {
+		e.setOutput(out)
+	}
+
+	args := toolArgsMap(tc)
+	lowerName := canonicalToolName(e.Name, e.Title)
 	switch lowerName {
 	case "swarm":
 		e.IsSubagent = true
-		act, _ := stringArg(tc.Args, "action")
-		nm, _ := stringArg(tc.Args, "name")
-		ttl, _ := stringArg(tc.Args, "title")
-		brief, _ := stringArg(tc.Args, "brief")
-		if mdl, ok := stringArg(tc.Args, "model"); ok {
+		act, _ := stringArg(args, "action")
+		nm, _ := stringArg(args, "name")
+		ttl, _ := stringArg(args, "title")
+		brief, _ := stringArg(args, "brief")
+		if mdl, ok := stringArg(args, "model"); ok {
 			e.SubagentModel = mdl
 		}
-		if ws, ok := stringArg(tc.Args, "workspace"); ok {
+		if ws, ok := stringArg(args, "workspace"); ok {
 			e.SubagentWorkspace = ws
 		}
 		e.SubagentType = firstNonEmptyStr(act, "swarm")
@@ -1390,7 +1403,7 @@ func populateToolPresentation(e *ToolEntry, tc acp.ToolCallPayload, cwd string) 
 			e.SubagentRole = "Swarm"
 			e.SubagentTask = "Named swarm: " + ttl
 		case "add":
-			targets := expandSwarmTargetNames(firstNonEmptyStr(nm, "worker"), tc.Args)
+			targets := expandSwarmTargetNames(firstNonEmptyStr(nm, "worker"), args)
 			e.SubagentRole = "@" + strings.Join(targets, ", @")
 			e.SubagentTask = truncateSingleLine(brief, 100)
 		case "kill":
@@ -1404,9 +1417,9 @@ func populateToolPresentation(e *ToolEntry, tc acp.ToolCallPayload, cwd string) 
 			e.SubagentTask = firstNonEmptyStr(act, e.Title)
 		}
 
-	case "ask_question", "default_api:ask_question":
+	case "ask_question":
 		e.IsQuestion = true
-		e.QuestionPrompts = extractQuestionPromptsFromArgs(tc.Args)
+		e.QuestionPrompts = extractQuestionPromptsFromArgs(args)
 		if len(e.QuestionPrompts) > 0 {
 			e.Target = e.QuestionPrompts[0]
 			e.TargetKind = ui.TargetText
@@ -1414,24 +1427,73 @@ func populateToolPresentation(e *ToolEntry, tc acp.ToolCallPayload, cwd string) 
 
 	case "invoke_subagent", "run_workflow":
 		e.IsSubagent = true
-		if role, ok := stringArg(tc.Args, "Role", "name", "Description"); ok {
-			e.SubagentRole = role
+		if role, ok := stringArg(args, "Role", "name", "Description"); ok {
+			e.SubagentRole = unquoteTranscriptString(role)
 		}
-		if typ, ok := stringArg(tc.Args, "TypeName", "action"); ok {
-			e.SubagentType = typ
+		if typ, ok := stringArg(args, "TypeName", "action"); ok {
+			e.SubagentType = unquoteTranscriptString(typ)
 		}
-		if prompt, ok := stringArg(tc.Args, "Prompt", "brief", "title"); ok {
-			e.SubagentTask = truncateSingleLine(prompt, 100)
+		if prompt, ok := stringArg(args, "Prompt", "brief", "title"); ok {
+			e.SubagentTask = truncateSingleLine(unquoteTranscriptString(prompt), 100)
 		}
-		if mdl, ok := stringArg(tc.Args, "Model", "model"); ok && !strings.EqualFold(mdl, "inherit") {
-			e.SubagentModel = mdl
+		if mdl, ok := stringArg(args, "Model", "model"); ok && !strings.EqualFold(unquoteTranscriptString(mdl), "inherit") {
+			e.SubagentModel = unquoteTranscriptString(mdl)
 		}
-		if ws, ok := stringArg(tc.Args, "Workspace", "workspace"); ok {
-			e.SubagentWorkspace = ws
+		if ws, ok := stringArg(args, "Workspace", "workspace"); ok {
+			e.SubagentWorkspace = unquoteTranscriptString(ws)
+		}
+
+	case "manage_subagents":
+		act := strings.ToLower(transcriptStringArg(args, "Action", "action"))
+		switch act {
+		case "kill_all":
+			e.OrchKind = "manage_kill_all"
+		case "kill":
+			e.OrchKind = "manage_kill"
+			if ids := transcriptStringSliceArg(args, "ConversationIds", "conversationIds"); len(ids) > 0 {
+				e.OrchTargetIDs = ids
+			}
+		case "list":
+			e.OrchKind = "manage_list"
+		default:
+			if e.OrchKind == "" {
+				outLower := strings.ToLower(e.Output)
+				if (strings.Contains(outLower, "killed") || strings.Contains(outLower, "terminated")) && !strings.Contains(outLower, "active subagent") {
+					if strings.Contains(outLower, "all") {
+						e.OrchKind = "manage_kill_all"
+					} else {
+						e.OrchKind = "manage_kill"
+					}
+				} else {
+					e.OrchKind = "manage_list"
+				}
+			}
+		}
+		if rows := extractManagedSubagentsList(e.Output); len(rows) > 0 {
+			e.OrchRows = rows
+			e.OrchKind = "manage_list"
+		}
+
+	case "send_message":
+		e.OrchKind = "send_message"
+		if rec := transcriptStringArg(args, "Recipient", "recipient", "To", "to"); rec != "" {
+			e.OrchTargetIDs = []string{rec}
+		}
+		if msg := transcriptStringArg(args, "Message", "message", "Content", "content"); msg != "" {
+			e.OrchBody = msg
+		}
+
+	case "define_subagent":
+		e.OrchKind = "define_subagent"
+		if nm := transcriptStringArg(args, "Name", "name"); nm != "" {
+			e.OrchTargetIDs = []string{nm}
+		}
+		if desc := transcriptStringArg(args, "Description", "description"); desc != "" {
+			e.OrchBody = desc
 		}
 	}
 
-	if cmdStr, ok := stringArg(tc.Args, "CommandLine", "command"); ok && cmdStr != "" {
+	if cmdStr, ok := stringArg(args, "CommandLine", "command"); ok && cmdStr != "" {
 		e.Command = cmdStr
 		e.Target = cmdStr
 		e.TargetKind = ui.TargetCommand
@@ -1442,22 +1504,15 @@ func populateToolPresentation(e *ToolEntry, tc acp.ToolCallPayload, cwd string) 
 		}
 		e.Target = disp
 		e.TargetKind = ui.TargetPath
-	} else if pathArg, ok := stringArg(tc.Args, "Path", "TargetFile", "SearchPath", "DirectoryPath"); ok && pathArg != "" {
+	} else if pathArg, ok := stringArg(args, "Path", "TargetFile", "SearchPath", "DirectoryPath"); ok && pathArg != "" {
 		e.Target = pathutil.DisplayPath(pathArg, cwd)
 		e.TargetKind = ui.TargetPath
-	} else if qArg, ok := stringArg(tc.Args, "Query", "query", "Pattern"); ok && qArg != "" {
+	} else if qArg, ok := stringArg(args, "Query", "query", "Pattern"); ok && qArg != "" {
 		e.Target = qArg
 		e.TargetKind = ui.TargetQuery
 	} else if e.Title != "" && e.Target == "" {
 		e.Target = e.Title
 		e.TargetKind = ui.TargetText
-	}
-
-	if code, ok := tc.ExtractExitCode(); ok {
-		e.ExitCode = &code
-	}
-	if out := tc.ExtractOutputText(); out != "" {
-		e.setOutput(out)
 	}
 
 	hintLine := 0
@@ -1708,9 +1763,22 @@ func readDiskSnippetSource(rawPath, cwd string) string {
 	return string(data)
 }
 
-func extractPlanEntriesFromToolCall(tc acp.ToolCallPayload) []acp.PlanEntry {
-	if entries := extractPlanEntriesFromArgs(tc.Args); len(entries) > 0 {
-		return entries
+func canonicalToolName(name, title string) string {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	lower = strings.TrimPrefix(lower, "default_api:")
+	if lower != "" {
+		return lower
+	}
+	t := strings.ToLower(strings.TrimSpace(title))
+	if strings.HasPrefix(t, "run ") {
+		return strings.TrimSpace(strings.TrimPrefix(t, "run "))
+	}
+	return ""
+}
+
+func toolArgsMap(tc acp.ToolCallPayload) map[string]any {
+	if len(tc.Args) > 0 {
+		return tc.Args
 	}
 	trimmed := bytes.TrimSpace(tc.RawInput)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
@@ -1720,7 +1788,11 @@ func extractPlanEntriesFromToolCall(tc acp.ToolCallPayload) []acp.PlanEntry {
 	if json.Unmarshal(trimmed, &rawArgs) != nil {
 		return nil
 	}
-	return extractPlanEntriesFromArgs(rawArgs)
+	return rawArgs
+}
+
+func extractPlanEntriesFromToolCall(tc acp.ToolCallPayload) []acp.PlanEntry {
+	return extractPlanEntriesFromArgs(toolArgsMap(tc))
 }
 
 func extractPlanEntriesFromArgs(args map[string]any) []acp.PlanEntry {

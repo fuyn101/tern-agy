@@ -967,3 +967,222 @@ func TestQuotaCacheComposerSegAndModelPickerColumns(t *testing.T) {
 	}
 	app.mu.Unlock()
 }
+
+func TestOrchestrationToolsManageSubagentsSendMessageAndDefine(t *testing.T) {
+	brainRoot := t.TempDir()
+	parentID := "parent-orch-1"
+	cid1 := "068967b1-b667-4ae4-aa7c-e7a4678ad352"
+
+	childPath := writeTranscriptLines(t, brainRoot, cid1, []string{
+		mustJSONLine(t, map[string]any{
+			"step_index": 0,
+			"source":     "SYSTEM",
+			"type":       "SYSTEM_MESSAGE",
+			"status":     "DONE",
+			"created_at": "2026-12-11T06:00:00Z",
+			"content":    "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-11T06:00:00Z sender=" + parentID + " content=Inspect go.mod\n</SYSTEM_MESSAGE>",
+		}),
+		mustJSONLine(t, map[string]any{
+			"step_index": 1,
+			"source":     "MODEL",
+			"type":       "PLANNER_RESPONSE",
+			"status":     "DONE",
+			"created_at": "2026-12-11T06:00:08Z",
+			"content":    "Checked go.mod",
+		}),
+	})
+	writeTranscriptLines(t, brainRoot, parentID, []string{
+		mustJSONLine(t, map[string]any{
+			"step_index": 1,
+			"source":     "MODEL",
+			"type":       "PLANNER_RESPONSE",
+			"status":     "DONE",
+			"created_at": "2026-12-11T05:59:59Z",
+			"tool_calls": []map[string]any{
+				{"name": "invoke_subagent", "args": map[string]any{"Role": `"Project Config Analyst"`, "TypeName": `"research"`, "Prompt": `"Inspect go.mod"`}},
+			},
+		}),
+		mustJSONLine(t, map[string]any{
+			"step_index": 2,
+			"source":     "MODEL",
+			"type":       "GENERIC",
+			"status":     "DONE",
+			"created_at": "2026-12-11T06:00:00Z",
+			"content":    fmt.Sprintf("Created the following subagent:\n{\"conversationId\":%q,\"logAbsoluteUri\":%q}", cid1, fileURI(childPath)),
+		}),
+	})
+
+	app := NewApp(context.Background(), Options{Cwd: t.TempDir(), HomeDir: t.TempDir(), BrainRoots: []string{brainRoot}})
+	defer app.Shutdown()
+
+	now := time.Now()
+	app.mu.Lock()
+	app.sessionID = parentID
+	app.turns = []*ConversationTurn{{ID: "t1", User: &TurnItem{ID: "t1_u", Kind: ItemUser, Text: "steer"}}}
+
+	// 1. Thought -> silent manage_subagents(list) -> Thought must stay clean (hiding Run manage_subagents)
+	// and coalesce surrounding thoughts cleanly while collapsed.
+	app.turns[0].Items = append(app.turns[0].Items, &TurnItem{ID: "th1", Kind: ItemThought, Text: "Checking worker status."})
+	listOut := fmt.Sprintf("You have 1 active subagent(s):\n[{\"role\":\"Project Config Analyst\",\"type\":\"research\",\"conversationId\":%q,\"state\":\"running\",\"stateDetail\":\"send_message: Messaged Parent Agent\"}]", cid1)
+	app.upsertToolCallLocked(acp.ToolCallPayload{
+		ToolCallID: "tc_manage_list",
+		Title:      "Run manage_subagents",
+		Status:     "in_progress",
+	}, now)
+	app.upsertToolCallLocked(acp.ToolCallPayload{
+		ToolCallID: "tc_manage_list",
+		Status:     "completed",
+		Content:    []acp.ToolContent{{Type: "content", Content: &acp.TextPayload{Type: "text", Text: listOut}}},
+	}, now.Add(time.Second))
+	app.turns[0].Items = append(app.turns[0].Items, &TurnItem{ID: "th2", Kind: ItemThought, Text: "All workers done."})
+
+	// 2. manage_subagents(kill) keeps kind/targets across argless completion update and resolves UUID -> role name.
+	app.upsertToolCallLocked(acp.ToolCallPayload{
+		ToolCallID: "tc_manage_kill",
+		Name:       "manage_subagents",
+		Status:     "in_progress",
+		Args:       map[string]any{"Action": `"kill"`, "ConversationIds": []any{cid1}},
+	}, now)
+	app.upsertToolCallLocked(acp.ToolCallPayload{
+		ToolCallID: "tc_manage_kill",
+		Status:     "completed",
+	}, now.Add(time.Second))
+
+	// 3. send_message resolves recipient conversation ID -> display name and summarizes message.
+	app.upsertToolCallLocked(acp.ToolCallPayload{
+		ToolCallID: "tc_send_msg",
+		Name:       "send_message",
+		Status:     "completed",
+		Args:       map[string]any{"Recipient": `"` + cid1 + `"`, "Message": `"Please double-check go.mod"`},
+	}, now)
+
+	// 4. define_subagent renders concise agent definition row.
+	app.upsertToolCallLocked(acp.ToolCallPayload{
+		ToolCallID: "tc_def_sub",
+		Name:       "define_subagent",
+		Status:     "completed",
+		Args:       map[string]any{"Name": `"schema-auditor"`, "Description": `"Audits ACP schemas"`},
+	}, now)
+
+	collapsedView := app.BuildViewLocked()
+	app.mu.Unlock()
+
+	for _, el := range regionElements(collapsedView.Main) {
+		n := el.Node()
+		if nodeContainsText(n, "Run manage_subagents") {
+			t.Fatal("must never fall back to raw 'Run manage_subagents'")
+		}
+		if nodeContainsText(n, "Subagents") {
+			t.Fatal("silent manage_subagents(list) should be hidden when not expanded")
+		}
+	}
+	mainText := strings.Builder{}
+	for _, el := range regionElements(collapsedView.Main) {
+		collectPlainText(&mainText, el.Node())
+	}
+	joined := mainText.String()
+	for _, want := range []string{"Stop subagent", "Project Config Analyst", "Message", "Define agent", "schema-auditor"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected %q in main view, got: %s", want, joined)
+		}
+	}
+
+	// Expanding with Ctrl+O reveals structured Subagents status table instead of raw JSON.
+	app.mu.Lock()
+	app.expandAll = true
+	app.bumpViewCacheLocked()
+	expandedView := app.BuildViewLocked()
+	app.mu.Unlock()
+
+	expandedPlain := tern.Plain(expandedView, 120)
+	if !strings.Contains(expandedPlain, "Subagents") || !strings.Contains(expandedPlain, "reported to parent") {
+		t.Fatalf("expected expanded manage_subagents(list) to render Subagents table with resolved 'reported to parent', got:\n%s", expandedPlain)
+	}
+}
+
+func TestShowContextCardDeduplicatesConsecutiveAndUsesEffectiveUsage(t *testing.T) {
+	app := NewApp(context.Background(), Options{Cwd: t.TempDir(), HomeDir: t.TempDir()})
+	defer app.Shutdown()
+
+	app.mu.Lock()
+	app.modelValue = "gemini-4-neon"
+	app.modelLabel = "Gemini 4 Neon"
+	app.subagents.ParentContextTokens = 236533
+	app.mu.Unlock()
+
+	app.ShowContextCard()
+	app.ShowContextCard()
+
+	app.mu.Lock()
+	view := app.BuildViewLocked()
+	noticeCount := 0
+	for _, turn := range app.turns {
+		for _, it := range turn.Items {
+			if it.Kind == ItemNotice {
+				noticeCount++
+			}
+		}
+	}
+	app.mu.Unlock()
+
+	if noticeCount != 1 {
+		t.Fatalf("expected consecutive ShowContextCard calls to update single notice card in place, got %d", noticeCount)
+	}
+	foundEffective := false
+	for _, el := range regionElements(view.Main) {
+		if nodeContainsText(el.Node(), "236,533 / 1,048,576 tokens") {
+			foundEffective = true
+			break
+		}
+	}
+	if !foundEffective {
+		t.Fatal("expected ShowContextCard to display effective seeded context 236,533 / 1,048,576 tokens")
+	}
+}
+
+func collectPlainText(b *strings.Builder, n tern.Node) {
+	for _, k := range []string{"text", "label", "value", "title", "target", "meta"} {
+		switch v := n.Props[k].(type) {
+		case string:
+			b.WriteString(v)
+			b.WriteByte(' ')
+		case ui.Rich:
+			b.WriteString(v.String())
+			b.WriteByte(' ')
+		case []ui.Rich:
+			for _, r := range v {
+				b.WriteString(r.String())
+				b.WriteByte(' ')
+			}
+		case []ui.Span:
+			for _, sp := range v {
+				b.WriteString(sp.T)
+			}
+			b.WriteByte(' ')
+		}
+	}
+	if tblRows, ok := n.Props["rows"].([]ui.TableRow); ok {
+		for _, r := range tblRows {
+			for _, c := range r.Cells {
+				switch cv := c.(type) {
+				case ui.Rich:
+					b.WriteString(cv.String())
+				case ui.BadgeCell:
+					b.WriteString(cv.Text)
+				}
+				b.WriteByte(' ')
+			}
+		}
+	}
+	for _, slot := range n.Slots {
+		if slot != nil {
+			collectPlainText(b, slot.Node())
+		}
+	}
+	for _, ch := range n.Children {
+		if ch != nil {
+			collectPlainText(b, ch.Node())
+		}
+	}
+}
+

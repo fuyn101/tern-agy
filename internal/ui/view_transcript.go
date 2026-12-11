@@ -183,17 +183,23 @@ func (a *App) buildInlineFollowupWorkingLocked(turn *ConversationTurn) tern.Elem
 // rendering standalone thoughts as native `ui.Trace` (`TraceCard`), tools as
 // `ui.Tool`, and subagents as `ui.Agent`.
 func (a *App) buildTurnItemsLocked(turn *ConversationTurn) []tern.Element {
+	visible := make([]*TurnItem, 0, len(turn.Items))
+	for _, it := range turn.Items {
+		if !a.isHiddenTurnItemLocked(it) {
+			visible = append(visible, it)
+		}
+	}
+
 	var out []tern.Element
-	items := turn.Items
 	supportsTrace := a.session == nil || a.session.Caps().HasKind("trace")
 
-	for i := 0; i < len(items); {
-		if supportsTrace && a.isExplorationStepLocked(items[i]) {
+	for i := 0; i < len(visible); {
+		if supportsTrace && a.isExplorationStepLocked(visible[i]) {
 			j := i + 1
-			for j < len(items) && a.isExplorationStepLocked(items[j]) {
+			for j < len(visible) && a.isExplorationStepLocked(visible[j]) {
 				j++
 			}
-			group := items[i:j]
+			group := visible[i:j]
 			if len(group) >= 2 {
 				if tr := a.buildExplorationTraceLocked(group); tr != nil {
 					out = append(out, tr)
@@ -202,12 +208,38 @@ func (a *App) buildTurnItemsLocked(turn *ConversationTurn) []tern.Element {
 				continue
 			}
 		}
-		if el := a.buildTurnItemNodeLocked(items[i]); el != nil {
+		if el := a.buildTurnItemNodeLocked(visible[i]); el != nil {
 			out = append(out, el)
 		}
 		i++
 	}
 	return out
+}
+
+func (a *App) isHiddenTurnItemLocked(it *TurnItem) bool {
+	if it == nil || it.Kind != ItemTool || it.Tool == nil {
+		return false
+	}
+	t := it.Tool
+	if _, isFrontPerm := a.effectiveToolRunStateLocked(t); isFrontPerm {
+		return false
+	}
+	if t.IsPlan {
+		return true
+	}
+	if t.OrchKind == "manage_list" {
+		if a.expandAll {
+			return false
+		}
+		if _, ok := a.foldOverrides[it.ID]; ok {
+			return false
+		}
+		if t.Status == "ask" || t.Status == "failed" || t.Status == "error" || (t.ExitCode != nil && *t.ExitCode != 0) {
+			return false
+		}
+		return true
+	}
+	return false
 }
 
 func (a *App) isExplorationStepLocked(it *TurnItem) bool {
@@ -221,7 +253,7 @@ func (a *App) isExplorationStepLocked(it *TurnItem) bool {
 		return false
 	}
 	t := it.Tool
-	if t.IsQuestion || t.IsPlan || t.IsSubagent || len(t.Diffs) > 0 || len(t.Images) > 0 {
+	if t.IsQuestion || t.IsPlan || t.IsSubagent || t.OrchKind != "" || len(t.Diffs) > 0 || len(t.Images) > 0 {
 		return false
 	}
 	if _, isFrontPerm := a.effectiveToolRunStateLocked(t); isFrontPerm {
@@ -879,11 +911,11 @@ func (a *App) buildTurnItemNodeLocked(it *TurnItem) tern.Element {
 		if it.Tool == nil {
 			return nil
 		}
+		if a.isHiddenTurnItemLocked(it) {
+			return nil
+		}
 		if _, isFrontPerm := a.effectiveToolRunStateLocked(it.Tool); isFrontPerm {
 			return a.buildToolCardLocked(it.ID, it.Tool)
-		}
-		if it.Tool.IsPlan {
-			return nil
 		}
 		if it.Tool.IsQuestion {
 			return a.buildQuestionToolSummaryLocked(it.ID, it.Tool)
@@ -1022,44 +1054,56 @@ func (a *App) buildQuestionToolSummaryLocked(key string, t *ToolEntry) tern.Elem
 
 func (a *App) buildToolCardLocked(key string, t *ToolEntry) tern.Element {
 	iconName, verb := classifyToolVerb(t)
+	targetText := firstNonEmptyStr(firstLineOnly(t.Target), t.Title)
+	targetKind := t.TargetKind
 	runState, isFrontPerm := a.effectiveToolRunStateLocked(t)
 	userExpandOverride, hasExplicitOverride := a.foldOverrides[key]
 
 	var meta []ui.Rich
 	var body []tern.Element
+	forceInline := false
+
+	if t.OrchKind != "" {
+		iconName, verb, targetText, targetKind, meta, body, forceInline = a.buildOrchToolPresentationLocked(t, runState)
+	} else {
+		trimmedTitle := strings.TrimSpace(t.Title)
+		trimmedTarget := strings.TrimSpace(t.Target)
+		if trimmedTitle != "" && !strings.EqualFold(trimmedTitle, trimmedTarget) && !strings.EqualFold(trimmedTitle, t.Name) {
+			if len([]rune(trimmedTitle)) <= 42 {
+				meta = append(meta, ui.Spans(ui.Span{T: trimmedTitle, S: "muted"}))
+			}
+		}
+
+		totalAdd, totalDel := 0, 0
+		for i, d := range t.Diffs {
+			totalAdd += d.Added
+			totalDel += d.Deleted
+			diffEl := ui.Diff{
+				Common: ui.Common{Key: fmt.Sprintf("diff%d", i)},
+				Path:   d.Path,
+				Mode:   ui.DiffAuto,
+			}
+			if len(d.Hunks) > 0 {
+				diffEl.Hunks = d.Hunks
+			} else {
+				diffEl.Text = d.Unified
+			}
+			body = append(body, diffEl)
+		}
+		if totalAdd > 0 || totalDel > 0 {
+			meta = append(meta, ui.Spans(
+				ui.Span{T: fmt.Sprintf("+%d", totalAdd), S: "ins mono"},
+				ui.Span{T: " "},
+				ui.Span{T: fmt.Sprintf("−%d", totalDel), S: "del mono"},
+			))
+		}
+	}
 
 	trimmedTitle := strings.TrimSpace(t.Title)
 	trimmedTarget := strings.TrimSpace(t.Target)
 	intentTip := ""
-	if trimmedTitle != "" && !strings.EqualFold(trimmedTitle, trimmedTarget) && !strings.EqualFold(trimmedTitle, t.Name) {
+	if t.OrchKind == "" && trimmedTitle != "" && !strings.EqualFold(trimmedTitle, trimmedTarget) && !strings.EqualFold(trimmedTitle, t.Name) {
 		intentTip = trimmedTitle
-		if len([]rune(trimmedTitle)) <= 42 {
-			meta = append(meta, ui.Spans(ui.Span{T: trimmedTitle, S: "muted"}))
-		}
-	}
-
-	totalAdd, totalDel := 0, 0
-	for i, d := range t.Diffs {
-		totalAdd += d.Added
-		totalDel += d.Deleted
-		diffEl := ui.Diff{
-			Common: ui.Common{Key: fmt.Sprintf("diff%d", i)},
-			Path:   d.Path,
-			Mode:   ui.DiffAuto,
-		}
-		if len(d.Hunks) > 0 {
-			diffEl.Hunks = d.Hunks
-		} else {
-			diffEl.Text = d.Unified
-		}
-		body = append(body, diffEl)
-	}
-	if totalAdd > 0 || totalDel > 0 {
-		meta = append(meta, ui.Spans(
-			ui.Span{T: fmt.Sprintf("+%d", totalAdd), S: "ins mono"},
-			ui.Span{T: " "},
-			ui.Span{T: fmt.Sprintf("−%d", totalDel), S: "del mono"},
-		))
 	}
 
 	hasDiff := len(t.Diffs) > 0
@@ -1072,33 +1116,42 @@ func (a *App) buildToolCardLocked(key string, t *ToolEntry) tern.Element {
 		collapsed = !userExpandOverride
 	}
 
-	showFullCmd := t.Command != "" && (strings.Contains(t.Command, "\n") || len([]rune(t.Command)) > 48 || isFrontPerm || (hasExplicitOverride && userExpandOverride))
-	if showFullCmd {
-		body = append(body, ui.Code{
-			Common: ui.Common{Key: "cmd"},
-			Lang:   "bash",
-			Text:   t.Command,
-			Wrap:   true,
-		})
-	}
-	if out := strings.TrimRight(t.Output, "\r\n"); out != "" {
-		ansiNode := ui.Ansi{
-			Common: ui.Common{Key: "out", Role: "omp.tool.bash.output"},
-			Text:   out,
-			Follow: runState == ui.Running,
+	if t.OrchKind == "" {
+		showFullCmd := t.Command != "" && (strings.Contains(t.Command, "\n") || len([]rune(t.Command)) > 48 || isFrontPerm || (hasExplicitOverride && userExpandOverride))
+		if showFullCmd {
+			body = append(body, ui.Code{
+				Common: ui.Common{Key: "cmd"},
+				Lang:   "bash",
+				Text:   t.Command,
+				Wrap:   true,
+			})
 		}
-		if runState == ui.Running && !(hasExplicitOverride && userExpandOverride) {
-			ansiNode.Preview = ui.PreviewTail(6)
+		if out := strings.TrimRight(t.Output, "\r\n"); out != "" {
+			ansiNode := ui.Ansi{
+				Common: ui.Common{Key: "out", Role: "omp.tool.bash.output"},
+				Text:   out,
+				Follow: runState == ui.Running,
+			}
+			if runState == ui.Running && !(hasExplicitOverride && userExpandOverride) {
+				ansiNode.Preview = ui.PreviewTail(6)
+			}
+			body = append(body, ansiNode)
 		}
-		body = append(body, ansiNode)
-	}
-	if imgRow := a.buildImageStripLocked("images", "omp.user.images", "omp.user.image", t.Images); imgRow != nil {
-		body = append(body, imgRow)
+		if imgRow := a.buildImageStripLocked("images", "omp.user.images", "omp.user.image", t.Images); imgRow != nil {
+			body = append(body, imgRow)
+		}
+	} else if hasError {
+		if out := strings.TrimSpace(t.cleanOutputText()); out != "" {
+			body = append(body, ui.Ansi{
+				Common: ui.Common{Key: "err_out"},
+				Text:   limitLines(out, 24),
+			})
+		}
 	}
 
 	isReadOrSearch := iconName == "read" || iconName == "search"
 	var frame ui.ToolFrame
-	if isReadOrSearch && !hasDiff && !hasImages && !isFrontPerm && !hasError {
+	if (forceInline || isReadOrSearch) && !hasDiff && !hasImages && !isFrontPerm && !hasError {
 		frame = ui.FrameInline
 	}
 
@@ -1203,8 +1256,8 @@ func (a *App) buildToolCardLocked(key string, t *ToolEntry) tern.Element {
 		},
 		Name:        iconName,
 		Title:       ui.T(verb),
-		Target:      ui.T(firstNonEmptyStr(firstLineOnly(t.Target), t.Title)),
-		TargetKind:  t.TargetKind,
+		Target:      ui.T(targetText),
+		TargetKind:  targetKind,
 		Intent:      intentTip,
 		Meta:        meta,
 		Status:      runState,
@@ -1229,6 +1282,192 @@ func (a *App) buildToolCardLocked(key string, t *ToolEntry) tern.Element {
 		node.Tools = pickerTools
 	}
 	return node
+}
+
+func (a *App) resolveOrchTargetNameLocked(idOrName string) string {
+	trimmed := strings.TrimSpace(idOrName)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.EqualFold(trimmed, a.sessionID) {
+		return "parent"
+	}
+	if rec := a.subagents.RecordByRef(trimmed); rec != nil && rec.DisplayName != "" {
+		return rec.DisplayName
+	}
+	for _, rec := range a.subagents.Records {
+		if strings.EqualFold(rec.Ref, trimmed) || strings.EqualFold(rec.DisplayName, trimmed) {
+			return rec.DisplayName
+		}
+	}
+	for _, m := range a.swarm.Members {
+		if m.ConversationID == trimmed || strings.EqualFold(m.Name, trimmed) {
+			if strings.HasPrefix(m.Name, "@") {
+				return m.Name
+			}
+			return "@" + m.Name
+		}
+	}
+	if len(trimmed) >= 24 && strings.Contains(trimmed, "-") {
+		return trimmed[:8]
+	}
+	return trimmed
+}
+
+func (a *App) buildOrchToolPresentationLocked(t *ToolEntry, runState ui.RunState) (
+	iconName string,
+	verb string,
+	target string,
+	targetKind ui.TargetKind,
+	meta []ui.Rich,
+	body []tern.Element,
+	forceInline bool,
+) {
+	forceInline = true
+	targetKind = ui.TargetText
+	switch t.OrchKind {
+	case "manage_list":
+		iconName = "agent"
+		verb = "Subagents"
+		if runState == ui.Running || runState == ui.Pending {
+			target = "checking…"
+			return
+		}
+		if len(t.OrchRows) == 0 {
+			outLower := strings.ToLower(t.Output)
+			if strings.Contains(outLower, "no active") || strings.Contains(outLower, "0 active") {
+				target = "none active"
+			} else {
+				target = "checked status"
+			}
+			return
+		}
+		activeCount := 0
+		rows := make([]ui.TableRow, 0, len(t.OrchRows))
+		for i, r := range t.OrchRows {
+			name := firstNonEmptyStr(a.resolveOrchTargetNameLocked(r.ConversationID), r.Role, r.ConversationID)
+			stText := strings.TrimSpace(r.State)
+			stTone := ui.ToneMuted
+			if r.ConversationID != "" {
+				if rec := a.subagents.RecordByRef(r.ConversationID); rec != nil {
+					switch rec.Status {
+					case "done":
+						stText = "done"
+						stTone = ui.ToneSuccess
+					case "stopped":
+						stText = "stopped"
+						stTone = ui.ToneWarning
+					case "failed":
+						stText = "failed"
+						stTone = ui.ToneError
+					default:
+						stText = "running"
+						stTone = ui.ToneAccent
+					}
+				}
+			}
+			if strings.EqualFold(stText, "running") || strings.EqualFold(stText, "waiting_for_input") {
+				activeCount++
+				if stText == "waiting_for_input" {
+					stTone = ui.ToneWarning
+				} else {
+					stTone = ui.ToneAccent
+				}
+			}
+			detail := strings.TrimSpace(r.StateDetail)
+			if rec := a.subagents.RecordByRef(r.ConversationID); rec != nil && rec.Status == "done" && strings.HasPrefix(strings.ToLower(detail), "send_message") {
+				detail = "reported to parent"
+			}
+			rows = append(rows, ui.TableRow{
+				ID: fmt.Sprintf("sub_%d", i),
+				Cells: map[string]ui.Cell{
+					"agent":  ui.T(name),
+					"status": ui.BadgeCell{Text: firstNonEmptyStr(stText, "unknown"), Tone: stTone},
+					"detail": ui.T(truncateSingleLine(firstNonEmptyStr(detail, "—"), 64)),
+				},
+			})
+		}
+		doneCount := len(t.OrchRows) - activeCount
+		target = fmt.Sprintf("%d listed", len(t.OrchRows))
+		if activeCount > 0 && doneCount > 0 {
+			meta = append(meta, ui.T(fmt.Sprintf("%d active · %d done", activeCount, doneCount)))
+		} else if activeCount > 0 {
+			meta = append(meta, ui.T(fmt.Sprintf("%d active", activeCount)))
+		} else if doneCount > 0 {
+			meta = append(meta, ui.T(fmt.Sprintf("%d done", doneCount)))
+		}
+		body = append(body, ui.Table{
+			Common: ui.Common{Key: "sub_tbl"},
+			Cols: []ui.Column{
+				{ID: "agent", Head: ui.T("Agent"), Mono: true},
+				{ID: "status", Head: ui.T("Status")},
+				{ID: "detail", Head: ui.T("Activity"), Grow: 1},
+			},
+			Rows: rows,
+		})
+
+	case "manage_kill":
+		iconName = "stop"
+		verb = "Stop subagent"
+		if len(t.OrchTargetIDs) > 1 {
+			verb = "Stop subagents"
+		}
+		names := make([]string, 0, len(t.OrchTargetIDs))
+		for _, id := range t.OrchTargetIDs {
+			if n := a.resolveOrchTargetNameLocked(id); n != "" {
+				names = append(names, n)
+			}
+		}
+		target = firstNonEmptyStr(strings.Join(names, ", "), "selected")
+
+	case "manage_kill_all":
+		iconName = "stop"
+		verb = "Stop subagents"
+		target = "all active"
+
+	case "send_message":
+		iconName = "message"
+		verb = "Message"
+		var recName string
+		if len(t.OrchTargetIDs) > 0 {
+			recName = a.resolveOrchTargetNameLocked(t.OrchTargetIDs[0])
+		}
+		target = firstNonEmptyStr(recName, "agent")
+		if preview := truncateSingleLine(strings.TrimSpace(t.OrchBody), 56); preview != "" {
+			meta = append(meta, ui.Spans(ui.Span{T: preview, S: "muted"}))
+		}
+		if full := strings.TrimSpace(t.OrchBody); full != "" {
+			body = append(body, ui.Md{
+				Common: ui.Common{Key: "msg"},
+				Text:   full,
+				Cwd:    a.cwd,
+			})
+		}
+
+	case "define_subagent":
+		iconName = "agent"
+		verb = "Define agent"
+		if len(t.OrchTargetIDs) > 0 {
+			target = t.OrchTargetIDs[0]
+		}
+		target = firstNonEmptyStr(target, "custom")
+		if preview := truncateSingleLine(strings.TrimSpace(t.OrchBody), 56); preview != "" {
+			meta = append(meta, ui.Spans(ui.Span{T: preview, S: "muted"}))
+		}
+		if desc := strings.TrimSpace(t.OrchBody); desc != "" {
+			body = append(body, ui.Md{
+				Common: ui.Common{Key: "desc"},
+				Text:   desc,
+				Cwd:    a.cwd,
+			})
+		}
+
+	default:
+		iconName, verb = classifyToolVerb(t)
+		target = firstNonEmptyStr(firstLineOnly(t.Target), t.Title)
+		targetKind = t.TargetKind
+	}
+	return
 }
 
 func (a *App) subagentRoleOccurrenceLocked(target *ToolEntry) int {

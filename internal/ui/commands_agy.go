@@ -751,6 +751,31 @@ func (a *App) fetchAndReplaceAccountUsage(itemID string) {
 	a.requestRedraw()
 }
 
+func (a *App) findTailNoticeByRoleLocked(role string) string {
+	for i := len(a.turns) - 1; i >= 0; i-- {
+		t := a.turns[i]
+		if t == nil {
+			continue
+		}
+		for j := len(t.Items) - 1; j >= 0; j-- {
+			it := t.Items[j]
+			if it == nil {
+				continue
+			}
+			if it.Kind != ItemNotice {
+				return ""
+			}
+			if it.Notice != nil {
+				if r, _ := it.Notice.Node().Props["role"].(string); r == role {
+					return it.ID
+				}
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
 // ShowContextCard renders a clean inline transcript `ui.Card` (`ui.Meter` + `ui.KV`)
 // summarizing active session tokens, model, thinking level, mode, workspace, and skills
 // without any modal overlay.
@@ -766,8 +791,7 @@ func (a *App) ShowContextCard() {
 	modeText := firstNonEmptyStr(a.modeLabel, prettyModeName(a.modeValue), "Auto")
 	wsDisp := pathutil.DisplayPath(a.cwd, "")
 	addDirs := slices.Clone(a.opts.AddDirs)
-	used := a.usedTokens
-	win := a.contextWindow
+	used, win, _ := a.effectiveContextUsageLocked()
 	skillCount := len(a.localSkills)
 	cmdCount := len(a.commands)
 	userTurns := 0
@@ -834,7 +858,8 @@ func (a *App) ShowContextCard() {
 		},
 	})
 
-	a.appendOrReplaceNoticeLocked("", func(id string) tern.Element {
+	replaceID := a.findTailNoticeByRoleLocked("tagy.notice.context")
+	a.appendOrReplaceNoticeLocked(replaceID, func(id string) tern.Element {
 		return ui.Card{
 			Common: ui.Common{Key: id, Role: "tagy.notice.context"},
 			Icon:   ui.IconLayers,

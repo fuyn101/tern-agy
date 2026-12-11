@@ -1822,7 +1822,7 @@ func extractManagedSubagentsList(text string) []managedSubagentSnapshot {
 	scope := text
 	if idx := strings.Index(text, "active subagent(s):"); idx >= 0 {
 		scope = text[idx:]
-	} else {
+	} else if trimmed := strings.TrimSpace(text); !strings.HasPrefix(trimmed, "[") {
 		return nil
 	}
 	blob := extractBalancedJSON(scope, '[', ']')
